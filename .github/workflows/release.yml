@@ -1,0 +1,20 @@
+name: Release
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+    paths: ['.github/workflows/release.yml', 'package.blood', 'plugins/pkcs11/package.blood', 'plugins/redact/package.blood']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: github.event.deleted != true
+    permissions:
+      contents: write
+    uses: bloody-solutions/.github/.github/workflows/release.yml@96063b6a554ead413604462adc8f59f4b5489cd1
+    with:
+      profile: cli
+      manifests: package.blood plugins/pkcs11/package.blood plugins/redact/package.blood
