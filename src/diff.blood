@@ -1,0 +1,89 @@
+namespace bloody_restish
+
+priv fn diff_fields(node: std.json.DocNode) -> Map<str, std.json.DocNode> from { node } fails { Problem } {
+    let fields = node.fields()
+    let lookup: Map<str, std.json.DocNode> = Map.new()
+    while fields.next(node) is .Some(field) {
+        let key = field.key_str()
+        if lookup.contains(key) { fail Problem { message: "Duplicate key in JSON object" } }
+        lookup.insert(move key, field.value)
+    }
+    lookup
+}
+
+priv struct Diff {
+    priv path: std.bytes.Bytes,
+    priv out: std.bytes.Bytes,
+    priv ignored: Set<str>
+}
+
+priv fn Diff.record(mut d: Diff, mark: str) fails { Problem } {
+    d.out.push_str(mark)
+    let opts = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+    std.json.push_str_bytes_with(mut d.out, d.path.view_of(), opts)
+    d.out.push_byte('\n')
+    if d.out.len() > 8 * 1024 * 1024 { fail Problem { message: "JSON diff exceeds 8 MiB" } }
+}
+
+priv fn Diff.visit(mut d: Diff, before: Option<std.json.DocNode>, after: Option<std.json.DocNode>) fails { Problem } {
+    if !d.ignored.is_empty() && d.ignored.contains_bytes(d.path.view_of()) { return }
+    let .Some(a) = before else { return d.record("+ ")? }
+    let .Some(b) = after else { return d.record("- ")? }
+    if a.kind() != b.kind() { return d.record("~ ")? }
+    let prefix = d.path.len()
+    if a.is_object() {
+        let left = diff_fields(a)?
+        let right = diff_fields(b)?
+        let keys = left.keys()
+        for key in right.keys_view() {
+            if !left.contains(key) { keys.push(key.clone()) }
+        }
+        keys.sort()
+        for key in keys {
+            d.path.push_byte('/')
+            d.path.push_str(key.replace("~", "~0").replace("/", "~1"))
+            d.visit(left.lookup(key), right.lookup(key))?
+            d.path.truncate(prefix)
+        }
+    } else if a.is_array() {
+        let left = a.elems()
+        let right = b.elems()
+        for i in 0..std.num.max(a.len(), b.len()) {
+            d.path.push_byte('/')
+            d.path.push_u64(i)
+            d.visit(left.next(a), right.next(b))?
+            d.path.truncate(prefix)
+        }
+    } else if a.is_str() {
+        if a.as_str() != b.as_str() { d.record("~ ")? }
+    } else if !std.bytes.eq(a.raw_bytes(), b.raw_bytes()) {
+        // Preserve the full decimal spelling, even outside the range of f64.
+        d.record("~ ")?
+    }
+}
+
+priv fn valid_pointer(p: str) -> bool {
+    if !p.is_empty() && !p.starts_with("/") { return false }
+    for i in 0..p.len() {
+        if p.byte(i) == '~' && (i + 1 == p.len() || !(p.byte(i+1) is '0' | '1')) { return false }
+    }
+    true
+}
+
+pub fn compare_json(before: str, after: str, ignore: Vec<str>) -> str fails { Problem } {
+    let ignored: Set<str> = Set.new()
+    for path in ignore {
+        if !valid_pointer(path) { fail Problem { message: "Expected a JSON Pointer, e.g. /items/0/id" } }
+        let _ = ignored.insert(path.clone())
+    }
+    let opts = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+    let left = std.json.Doc.parse_with(before, opts) catch {
+        std.json.Bad { .. } => fail Problem { message: "Invalid first JSON document (maximum depth 64)" }
+    }
+    let right = std.json.Doc.parse_with(after, opts) catch {
+        std.json.Bad { .. } => fail Problem { message: "Invalid second JSON document (maximum depth 64)" }
+    }
+    let d = Diff { path: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), ignored: move ignored }
+    d.visit(.Some(left.root()), .Some(right.root()))?
+    d.out.to_str() catch { std.Malformed { .. } => fail Problem { message: "Invalid JSON diff text" } }
+}

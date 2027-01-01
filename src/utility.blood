@@ -1,0 +1,71 @@
+namespace bloody_restish
+
+fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let dir = directory()?
+    let cache = cache_directory()?
+    let present = std.sys.Fs.exists(dir)?
+    let state = if present { "present" } else { "created on first connect" }
+    std.sys.Stdio.write_out("bloody-restish 0.1.0\nConfig  ${std.text.escape_term_hazards(dir)} ($state)\nCache   ${std.text.escape_term_hazards(cache)}\n")?
+    let errors: u64 = 0
+    if present {
+        for entry in std.sys.Fs.list(dir)? {
+            if !entry.name.ends_with(".json") { continue }
+            let name = entry.name[0..entry.name.len()-5]
+            if !valid_name(name) { continue }
+            let record: Option<Connection> = try load_api(name)
+            if record is .Some(api) && (try operations(api.spec)).is_ok() {
+                std.sys.Stdio.write_out("OK      $name\n")?
+            } else {
+                errors += 1
+                std.sys.Stdio.write_out("Invalid $name\n")?
+            }
+        }
+    }
+    if errors > 0 { 1 } else { 0 }
+}
+
+// Return resolved HTTP Link targets as data without visiting any of them.
+fn link_targets(url: str, headers: http.ClientHeaders) -> str fails { Problem } {
+    let base = std.url.parse(url) catch { _ => fail Problem { message: "Invalid base URL" } }
+    let out = "["
+    for line in headers.get_all("Link") {
+        for part in link_parts(line, ',') {
+            let tokens = link_parts(part, ';')
+            if tokens.is_empty() { continue }
+            let first = tokens[0]
+            if !first.starts_with("<") || !first.ends_with(">") { continue }
+            let .Ok(link) = try base.resolve(first[1..first.len()-1]) else { continue }
+            if !(link.scheme is "https" | "http") || !link.userinfo.is_empty() { continue }
+            let rel = ""
+            let anchored = false
+            for i in 1..tokens.len() {
+                let .Ok(pair) = try tokens[i].split_once("=") else { continue }
+                if std.text.eq_ignore_ascii_case(pair.before.trim(), "anchor") { anchored = true }
+                if std.text.eq_ignore_ascii_case(pair.before.trim(), "rel") {
+                    let s = pair.after.trim()
+                    rel = if s.len() > 1 && s.starts_with("\"") && s.ends_with("\"") {
+                        s[1..s.len()-1].clone()
+                    } else { s.clone() }
+                }
+            }
+            if anchored { continue }
+            if out.len() > 1 { out.push(",") }
+            out.push("{\"rel\":${std.json.encode(rel)},\"href\":${std.json.encode(link.href())}}")
+            if out.len() > 8 * 1024 * 1024 { fail Problem { message: "Link list too large" } }
+        }
+    }
+    out.push("]")
+    out
+}
+
+fn links(opts: Options) -> u8 needs { http.Client, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if opts.words.len() != 2 || opts.data.is_some() { fail Problem { message: "Use links URL" } }
+    let req = request(.Get, opts.words[1], opts, .Empty)?
+    let resp = send(req, opts.verbose)?
+    if resp.is_ok() {
+        let data = link_targets(req.url, resp.headers)?
+        resp.body = std.bytes.of_str("$data\n")
+    }
+    if !opts.silent { render(resp, opts.filter, opts.output, opts.include, opts.columns)? }
+    status_code(resp.status, opts.ignore_status)
+}

@@ -1,0 +1,31 @@
+namespace bloody_restish
+
+struct Expectation { path: str, expected: str }
+
+// Parse expectations before issuing the request, including requests with side effects.
+fn expectation(arg: str) -> Expectation fails { Problem } {
+    let bad = Problem { message: "Use --expect 'status=200' or --expect 'body.done=true' with a JSON value" }
+    let pair = arg.split_once("=") catch { NotFound {} => fail bad }
+    if pair.before.is_empty() { fail bad }
+    let value = std.json.Value.parse(pair.after) catch { std.json.Bad { .. } => fail bad }
+    if pair.before == "status" {
+        let n = value.as_u64() ?? 0
+        if n < 100 || n > 599 { fail bad }
+    }
+    Expectation { path: pair.before.clone(), expected: value.encode() }
+}
+
+fn verify_response(resp: http.ClientResponse, checks: Vec<Expectation>) -> bool
+    needs { std.sys.Stdio } fails { Problem } {
+    let matched = true
+    for check in checks {
+        let ok = if (try select_value(resp, check.path)) is .Ok(value) {
+            compare_json(check.expected, value.encode(), [])?.is_empty()
+        } else { false }
+        if !ok {
+            std.sys.Stdio.eprintln("Expectation failed at ${std.text.escape_term_hazards(check.path)}")
+            matched = false
+        }
+    }
+    matched
+}

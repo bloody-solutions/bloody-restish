@@ -1,0 +1,218 @@
+namespace bloody_restish
+
+fn usage() -> str {
+    """
+    bloody-restish 0.1.0
+
+    bloody-restish [METHOD] URL [FIELDS]    Use the native Blood client
+    bloody-restish api connect NAME URL [--spec FILE]
+    bloody-restish api profile NAME PROFILE BASE_URL [--token-env ENVNAME]
+    bloody-restish api list | sync NAME | inspect NAME | remove NAME
+    bloody-restish NAME [OPERATION [PATH-ARGS...]]
+    bloody-restish diff LEFT RIGHT [--ignore /pointer]...
+
+    bloody-restish bulk init URL | status | list | diff | pull | reset | push
+    bloody-restish csv --encode | --decode
+    bloody-restish mcp serve NAME
+    bloody-restish cache list | info | clear
+    bloody-restish plugin list
+    bloody-restish links URL
+    bloody-restish doctor
+    bloody-restish shell completion bash | zsh | fish
+
+    Diff accepts files, HTTP(S) URLs and - for stdin. Exit 0 for equal, 1 for changes.
+
+    Request options
+      -p PROFILE          Use a saved profile for a named operation
+      --oauth-token-url HTTPS_URL --oauth-client-id-env VAR --oauth-client-secret-env VAR
+      --oauth-scope TEXT  Request an OAuth client credentials scope
+      -H 'Name: value'    Add a header (repeatable)
+      -q name=value       Add a query parameter (repeatable)
+      -d DATA             Send text, JSON or - for stdin
+      -c TYPE             Set Content-Type
+      -f PATH             Select status, headers or a path like body.items[0].name
+      -o FORMAT           raw, json, yaml, table, csv, lines or ndjson
+      --rsh-columns LIST  Comma-separated table columns
+      --cache             Cache explicitly public GETs with max-age
+      --rsh-no-cache      Bypass the cache
+      --rsh-no-paginate   Stop after one page
+      --rsh-max-pages N   Maximum same-origin pages (default 25)
+      --rsh-max-items N   Limit collected items
+      --rsh-collect       Collect NDJSON into an array
+      --rsh-retry N       Retry transient HTTP errors on safe reads (up to 5)
+      -t TIME             Timeout in seconds or ms (default 30s)
+      --expect PATH=JSON  Check a field or status (repeatable, exit 1 on mismatch)
+      --rsh-ca-cert FILE  Use a PEM trust bundle for this invocation
+      -i                  Include HTTP status and headers
+      -v                  Print method, origin, status and sizes to stderr
+      -S                  Suppress response output
+      --rsh-ignore-status-code   Exit successfully even for HTTP errors
+
+    By default a body selects POST, otherwise GET. Use a quoted expression
+    such as 'user.name: Ada, active: true, tags[]: tea' to send JSON.
+    """
+}
+
+fn diff_input(source: str, opts: Options) -> str
+    needs { std.sys.Stdio, http.Client, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if source == "-" {
+        let bytes = stdin_bytes()?
+        return std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail Problem { message: "Expected UTF-8 on stdin" } }
+    }
+    if source.starts_with("https://") || source.starts_with("http://") { return fetch_text(source, opts)? }
+    read_text(source)?
+}
+
+fn diff_command(opts: Options) -> u8
+    needs { std.sys.Stdio, http.Client, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if opts.words.len() != 3 || (opts.words[1] == "-" && opts.words[2] == "-") {
+        fail Problem { message: "Use diff LEFT RIGHT with at most one '-' for stdin" }
+    }
+    if !opts.headers.is_empty() || !opts.query.is_empty() || opts.data.is_some() ||
+        !opts.filter.is_empty() || !opts.output.is_empty() || !opts.spec.is_empty() {
+        fail Problem { message: "Diff accepts --ignore, --rsh-ca-cert, -t, -S and -v. Pipe private responses via stdin" }
+    }
+    let before = diff_input(opts.words[1], opts)?
+    let after = diff_input(opts.words[2], opts)?
+    let changes = compare_json(before, after, opts.ignore)?
+    if changes.is_empty() { return 0 }
+    if !opts.silent { std.sys.Stdio.write_out(changes)? }
+    1
+}
+
+fn body_for(opts: Options, fields: Vec<str>, implicit_stdin: bool) -> http.ClientBody
+    needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if opts.data is .Some(data) {
+        if !fields.is_empty() { fail Problem { message: "Choose either -d or shorthand fields" } }
+        if data == "-" { return typed_body(stdin_bytes()?) }
+        return typed_body(std.bytes.of_str(data))
+    }
+    if !fields.is_empty() { return .Json { data: shorthand(fields)? } }
+    if implicit_stdin && !std.sys.Stdio.is_tty(0) {
+        let bytes = stdin_bytes()?
+        if !bytes.is_empty() { return typed_body(move bytes) }
+    }
+    .Empty
+}
+
+fn execute(opts: Options) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client } fails { Problem, std.sys.IoError } {
+    let words = opts.words
+    if opts.version || (!words.is_empty() && words[0] == "version") {
+        std.sys.Stdio.write_out("bloody-restish 0.1.0\n")?
+        return 0
+    }
+    if words.is_empty() || words[0] == "help" {
+        std.sys.Stdio.write_out("${usage()}\n")?
+        return 0
+    }
+    let first = words[0]
+    if !opts.token_env.is_empty() && !(first == "api" && words.len() > 1 && words[1] == "profile") {
+        fail Problem { message: "--token-env is for api profile only" }
+    }
+    if !opts.profile.is_empty() && !valid_name(first) {
+        fail Problem { message: "Use -p with a named API operation" }
+    }
+    if first is "bulk" | "shell" | "cache" | "api" | "mcp" | "diff" | "plugin" | "doctor" | "links" {
+        if !opts.oauth_url.is_empty() || !opts.oauth_secret.is_empty() || !opts.oauth_id.is_empty() || !opts.oauth_scope.is_empty() {
+            fail Problem { message: "OAuth flags apply to a direct request or a named operation" }
+        }
+        if !opts.checks.is_empty() { fail Problem { message: "--expect is for requests only" } }
+    }
+    if first == "shell" { return shell(opts)? }
+    if first == "cache" { return cache_command(opts)? }
+    if first == "bulk" { return bulk(opts)? }
+    if first == "plugin" { return plugins(opts)? }
+    if first == "mcp" && !opts.help { return mcp(opts)? }
+    if opts.help {
+        if valid_name(first) {
+            let api = load_api(first)?
+            std.sys.Stdio.write_out("$first  ${api.base}\n${operations(api.spec)?}")?
+        } else { std.sys.Stdio.write_out("${usage()}\n")? }
+        return 0
+    }
+    if first == "doctor" { return doctor()? }
+    if first == "diff" { return diff_command(opts)? }
+    if first != "bulk" && (opts.force || opts.remote || !opts.url_template.is_empty() || !opts.match_expr.is_empty()) {
+        fail Problem { message: "Bulk options are only available on the bulk command" }
+    }
+    if !opts.ignore.is_empty() { fail Problem { message: "--ignore is for diff only" } }
+    if first == "api" { return api(opts)? }
+    if !opts.spec.is_empty() { fail Problem { message: "--spec is for api connect or sync" } }
+    if !(opts.output is "" | "raw" | "json" | "yaml" | "ndjson" | "lines" | "csv" | "table") {
+        fail Problem { message: "Unknown output format" }
+    }
+    if !opts.columns.is_empty() && opts.output != "table" { fail Problem { message: "Use --rsh-columns with -o table" } }
+    if first == "links" { return links(opts)? }
+    let method = verb(first)
+    let settings = opts.clone()
+    let target: str = ""
+    let fields: Vec<str> = []
+    if valid_name(first) {
+        let record = load_api(first)?
+        if words.len() == 1 {
+            std.sys.Stdio.write_out(operations(record.spec)?)?
+            return 0
+        }
+        let op = resolve(record.spec, words[1], words.slice(2, words.len()))?
+        let base = profile_base(first, record.base, mut settings)?
+        target = "$base${op.path}"
+        method = verb(op.method)
+    } else {
+        let i: u64 = if method.is_some() { 1 } else { 0 }
+        if i >= words.len() { fail Problem { message: "Expected a URL after the method" } }
+        target = words[i].clone()
+        fields = words.slice(i + 1, words.len())
+    }
+    let input = method.is_none() || method is .Some(.Post) | .Some(.Put) | .Some(.Patch)
+    let body = body_for(opts, fields, input)?
+    let fallback: http.Method = if body is .Empty { .Get } else { .Post }
+    oauth(target, mut settings)?
+    let req = request(method ?? fallback, target, settings, move body)?
+    let result = fetch_request(req, settings)?
+    let resp = pages(req, settings, move result)?
+    let matched = verify_response(resp, opts.checks)?
+    if !opts.silent { render(resp, opts.filter, opts.output, opts.include, opts.columns)? }
+    if !matched { return 1 }
+    status_code(resp.status, opts.ignore_status || opts.checks.any { c => c.path == "status" })
+}
+
+// A caller-supplied bundle is scoped to this invocation. With no override
+// the system trust store remains in charge.
+priv layer TrustRoots(path: str): std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if path.is_empty() {
+            return provide { std.sys.TlsRoots.Live } { std.sys.TlsRoots.system_roots()? }
+        }
+        let pem = std.sys.Fs.read_regular_bounded(path, 16 * 1024 * 1024)?
+        .Pem { bytes: move pem }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if std.sys.Env.arg0_bytes() is .Some(prog) {
+                let bin = prog.to_str() ?? ""
+                if bin == "restish-csv" || bin.ends_with("/restish-csv") { return csv_plugin(args)? }
+            }
+            if !args.is_empty() && args[0] == "csv" { return csv_plugin(args.slice(1, args.len()))? }
+            let opts = parse(args)?
+            // Only URLs chosen by the caller are contacted. No automatic redirect hops.
+            let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { TrustRoots(opts.ca_cert), tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(cfg) } {
+                execute(opts)?
+            }
+        } catch {
+            Problem { message } => {
+                std.sys.Stdio.eprintln("bloody-restish: ${std.text.escape_term_hazards(message)}")
+                2
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("bloody-restish: ${std.text.escape_term_hazards(path)} $kind")
+                2
+            },
+        }
+    }
+}

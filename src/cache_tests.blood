@@ -1,0 +1,94 @@
+namespace bloody_restish
+
+priv fn cache_route(control: str, extra: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.set("Cache-Control", control)?
+    h.set("Content-Type", "application/octet-stream")?
+    if !extra.is_empty() { h.set(extra, "sensitive")? }
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 200, move h, [0, 255, 7]))
+}
+
+test "cache preserves bytes and headers, honours max-age and bypasses on demand" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/scratch")
+        cache_route("Public, max-age=10", "")?
+        let req = http.ClientRequest.get("https://example.test/items")
+        let opts = Options { cache: true }
+        let _ = cached_send(req, Options {})?
+        assert !std.sys.Fs.exists("/scratch")?
+        let _ = cached_send(req, opts)?
+        std.sys.Clock.Test.advance(std.time.seconds(9))
+        let hit = cached_send(req, opts)?
+        assert hit.header("Content-Type") == .Some("application/octet-stream")
+        assert hit.body == [0, 255, 7]
+        assert http.ClientStubCtrl.request_count() == 2
+        let _ = cached_send(req, Options { cache: true, no_cache: true })?
+        assert http.ClientStubCtrl.request_count() == 3
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let _ = cached_send(req, opts)?
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "cache never reuses a public response for credentials, query strings or custom request metadata" {
+    let opts = Options { cache: true }
+    let base = "https://example.test/items"
+    assert !cacheable_request(http.ClientRequest.get("$base?key=a"), opts)
+    assert !cacheable_request(http.ClientRequest.post(base), opts)
+    assert !cacheable_request(http.ClientRequest.get(base), Options { cache: true, ca_cert: "custom" })
+    for name in ["Authorization", "Cookie", "X-API-Key", "Accept", "Range"] {
+        let req = http.ClientRequest.get(base)
+        req.headers.append(name, "secret")?
+        assert !cacheable_request(req, opts)
+    }
+}
+
+test "cache ignores private, non-fresh, variant and credential-bearing replies" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let req = http.ClientRequest.get("https://example.test/items")
+        for extra in ["Vary", "Set-Cookie", "X-Token"] {
+            http.ClientStubCtrl.clear_routes()
+            cache_route("public, max-age=60", extra)?
+            let _ = cached_send(req, Options { cache: true })?
+        }
+        assert !std.sys.Fs.exists(cache_directory()?)?
+    }
+    for value in ["max-age=20", "public", "public, max-age=0", "public, max-age=1, max-age=2",
+                  "private, max-age=30", "public, max-age=30, no-store", "public, no-cache, max-age=30"] {
+        let h = http.ClientHeaders.new()
+        h.set("Cache-Control", value)?
+        assert cache_lifetime(h, 123) == 0
+    }
+}
+
+test "cache age and Date reduce the response lifetime" {
+    let h = http.ClientHeaders.new()
+    h.set("Cache-Control", "public, max-age=60")?
+    h.set("Age", "5")?
+    assert cache_lifetime(h, 20) == 55
+    h.set("Date", "Thu, 01 Jan 1970 00:00:00 GMT")?
+    assert cache_lifetime(h, 20) == 40
+    assert cache_lifetime(h, 90) == 0
+}
+
+test "cache list hides URLs and clear leaves unrelated files intact" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home")
+        cache_route("public, max-age=600", "")?
+        let req = http.ClientRequest.get("https://example.test/items")
+        let _ = cached_send(req, Options { cache: true })?
+        let dir = cache_directory()?
+        let other = std.path.join(dir, "other.json")
+        std.sys.write_text(other, "keep")?
+        assert cache_command(Options { words: ["cache", "list"] })? == 0
+        let listing = std.sys.Stdio.Capture.stdout_text()?
+        assert !listing.contains("example.test")
+        assert listing.contains("1 entries")
+        assert cache_command(Options { words: ["cache", "clear"] })? == 0
+        assert std.sys.Fs.read_text(other)? == "keep"
+        assert std.sys.Fs.list(dir)?.len() == 1
+        let _ = cached_send(req, Options { cache: true })?
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}

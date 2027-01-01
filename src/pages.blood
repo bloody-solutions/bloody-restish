@@ -1,0 +1,150 @@
+namespace bloody_restish
+
+// Commas and semicolons are data inside Link targets and quoted parameters.
+priv fn link_parts(text: str, separator: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let quoted = false
+    let target = false
+    let escaped = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if escaped { escaped = false }
+        else if quoted && c == '\\' { escaped = true }
+        else if !target && c == '"' { quoted = !quoted }
+        else if !quoted && c == '<' { target = true }
+        else if !quoted && c == '>' { target = false }
+        else if !quoted && !target && c == separator {
+            parts.push(text[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    if !quoted && !target { parts.push(text[start..text.len()].trim().clone()) }
+    parts
+}
+
+priv fn next_link(headers: http.ClientHeaders) -> Option<str> {
+    for line in headers.get_all("Link") {
+        for entry in link_parts(line, ',') {
+            let parts = link_parts(entry, ';')
+            if parts.len() < 2 { continue }
+            let target = parts[0]
+            if !target.starts_with("<") || !target.ends_with(">") { continue }
+            let next = false
+            let anchored = false
+            for i in 1..parts.len() {
+                let .Ok(pair) = try parts[i].split_once("=") else { continue }
+                if std.text.eq_ignore_ascii_case(pair.before.trim(), "anchor") { anchored = true }
+                if !std.text.eq_ignore_ascii_case(pair.before.trim(), "rel") { continue }
+                let rel = std.text.ascii_lower_str(pair.after.trim())
+                if rel.starts_with("\"") && rel.ends_with("\"") && rel.len() >= 2 {
+                    next = rel[1..rel.len() - 1].split_whitespace().contains("next")
+                } else { next = rel == "next" }
+            }
+            if next && !anchored { return .Some(target[1..target.len()-1].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn is_ndjson(resp: http.ClientResponse) -> bool {
+    let mime = resp.header("Content-Type") ?? ""
+    let end = mime.find(";") ?? mime.len()
+    std.text.ascii_lower_str(mime[0..end].trim()) is "application/x-ndjson" | "application/ndjson" |
+        "application/jsonl" | "application/x-jsonl" | "application/jsonlines" | "application/x-jsonlines" |
+        "application/json-lines" | "application/x-json-lines" | "text/x-ndjson" | "text/ndjson"
+}
+
+priv struct PageBuffer {
+    data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    count: u64 = 0,
+    limit: u64,
+}
+
+priv fn PageBuffer.full(p: PageBuffer) -> bool { p.limit > 0 && p.count >= p.limit }
+
+// Keep raw JSON slices, preserving large integers and the spelling of decimals.
+priv fn PageBuffer.add(mut p: PageBuffer, item: [u8]) fails { Problem } {
+    if p.data.len() + item.len() + 2 > 8 * 1024 * 1024 {
+        fail Problem { message: "Collected results exceed 8 MiB. Lower --rsh-max-items" }
+    }
+    p.data.push_byte(if p.count == 0 { '[' } else { ',' })
+    p.data.push_bytes(item)
+    p.count += 1
+}
+
+priv fn PageBuffer.append(mut p: PageBuffer, data: [u8], lines: bool) fails { Problem, std.json.Bad } {
+    if lines {
+        let start: u64 = 0
+        while start < data.len() && !p.full() {
+            let end = std.bytes.find_byte(data, start, data.len(), '\n')
+            let cursor = std.json.Cursor.new(data[start..end])
+            if cursor.next_doc()? is .Some(item) {
+                if !cursor.at_end() { fail Problem { message: "Expected one JSON value per NDJSON line" } }
+                p.add(item.raw()?)?
+            }
+            start = end + 1
+        }
+    } else {
+        let cursor = std.json.Cursor.new(data)
+        while !p.full() && cursor.next_elem()? is .Some(item) { p.add(item.raw()?)? }
+        if !p.full() && !cursor.at_end() { fail Problem { message: "Unexpected data after JSON array" } }
+    }
+}
+
+fn pages(req: http.ClientRequest, opts: Options, move resp: http.ClientResponse) -> http.ClientResponse
+    needs { http.Client, std.sys.Stdio } fails { Problem }
+{
+    if !resp.is_ok() || opts.output == "raw" && opts.filter.is_empty() { return resp }
+    let follow = req.method is .Get && req.body.is_empty() && !opts.no_paginate
+    let next: Option<str> = if follow { next_link(resp.headers) } else { .None }
+    let lines = is_ndjson(resp)
+    if !lines {
+        if next.is_none() && opts.max_items == 0 { return resp }
+        if !((try std.json.Cursor.new(resp.bytes()).kind()) is .Ok(.Array)) { return resp }
+    } else if !opts.collect && next.is_none() && opts.max_items == 0 &&
+              opts.filter.is_empty() && opts.output.is_empty() && !std.sys.Stdio.is_tty(1) {
+        return resp
+    }
+
+    let result = PageBuffer { limit: opts.max_items }
+    let invalid = Problem { message: "Expected a JSON array or NDJSON records while collecting responses" }
+    result.append(resp.bytes(), lines) catch { std.json.Bad { .. } => fail invalid, _ => ? }
+    let current = std.url.parse(req.url) catch { std.Malformed { .. } => fail Problem { message: "Invalid request URL" } }
+    let origin = current.origin()
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(current.href())
+    let url_bytes = req.url.len()
+    let number: u64 = 1
+    while !result.full() && next is .Some(link) {
+        if opts.max_pages > 0 && number >= opts.max_pages {
+            std.sys.Stdio.eprintln("warning: pagination stopped at --rsh-max-pages=${opts.max_pages}")
+            break
+        }
+        let .Ok(url) = try current.resolve(link) else { fail Problem { message: "Invalid pagination URL" } }
+        if !(url.scheme is "https" | "http") || url.origin() != origin ||
+            !url.userinfo.is_empty() || url.fragment.is_some() {
+            std.sys.Stdio.eprintln("warning: refusing to follow an unsafe or cross-origin pagination link")
+            break
+        }
+        let target = url.href()
+        if !seen.insert(target.clone()) {
+            std.sys.Stdio.eprintln("warning: pagination cycle detected")
+            break
+        }
+        url_bytes += target.len()
+        if url_bytes > 1024 * 1024 { fail Problem { message: "Pagination URL history exceeds 1 MiB" } }
+        let request = req.clone()
+        request.url = move target
+        let page = send(request, opts.verbose)?
+        if !page.is_ok() { return page }
+        result.append(page.bytes(), is_ndjson(page)) catch { std.json.Bad { .. } => fail invalid, _ => ? }
+        number += 1
+        current = move url
+        next = next_link(page.headers)
+    }
+    if result.count == 0 { result.data.push_byte('[') }
+    result.data.push_byte(']')
+    resp.body = result.data.into_vec()
+    resp
+}

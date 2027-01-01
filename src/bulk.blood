@@ -1,0 +1,398 @@
+namespace bloody_restish
+
+// The checkout has one metadata record and a saved baseline per resource.
+// Only explicitly requested filenames may create or delete remote resources.
+@derive(std.Json)
+priv struct BulkCheckout { url: str, filter: str, template: str }
+
+@derive(std.Json)
+priv struct BulkResource { url: str, version: str }
+
+@derive(std.Json)
+priv struct BulkSnapshot {
+    resource: BulkResource,
+    etag: str,
+    modified: str,
+    body: str,
+}
+
+priv fn bulk_safe(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_digit(c) || std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c)
+            || c is '-' | '_' | '.' | '~' | '%') { return false }
+    }
+    true
+}
+
+priv fn bulk_filename(base: str, url: str) -> str fails { Problem } {
+    let bad = Problem { message: "Expected a safe resource URL on the collection origin" }
+    let source = std.url.parse(base) catch { _ => fail bad }
+    let link = std.url.parse(url) catch { _ => fail bad }
+    if source.origin() != link.origin() || link.href() != url || !link.userinfo.is_empty()
+        || link.query.is_some() || link.fragment.is_some() || url == base { fail bad }
+    let parts = link.path.split("/")
+    let id = parts[parts.len() - 1]
+    if !bulk_safe(id) || id.len() > 195 { fail bad }
+    "$id.json"
+}
+
+priv fn bulk_key(item: std.json.Value, names: Vec<str>) -> str {
+    for name in names {
+        if item.get_view(name) is .Some(field) && (field.is_number() || field.is_str()) {
+            return field.as_str() ?? field.encode()
+        }
+    }
+    ""
+}
+
+priv fn bulk_template(pattern: str, item: std.json.Value) -> str fails { Problem } {
+    let href = ""
+    let pos: u64 = 0
+    while (try pattern.find_from("{", pos)) is .Ok(open) {
+        let end = pattern.find_from("}", open + 1) ?? pattern.len()
+        if end == pattern.len() { fail Problem { message: "Unclosed URL template" } }
+        let value = bulk_key(item, [pattern[open + 1..end].clone()])
+        if value.is_empty() || value is "." | ".." { fail Problem { message: "Invalid URL template value" } }
+        href.push(pattern[pos..open])
+        std.url.encode_component(mut href, value)
+        if href.len() > 8192 { fail Problem { message: "Resource URL too long" } }
+        pos = end + 1
+    }
+    href.push(pattern[pos..pattern.len()])
+    href
+}
+
+priv fn bulk_index(checkout: BulkCheckout, opts: Options) -> Map<str, BulkResource>
+    needs { http.Client, std.sys.Stdio } fails { Problem } {
+    let resp = send(request(.Get, checkout.url, opts, .Empty)?, opts.verbose)?
+    if !resp.is_ok() { fail Problem { message: "Collection returned HTTP ${resp.status}" } }
+    let list = select_value(resp, checkout.filter)?
+    let .List { items } = list else { fail Problem { message: "Expected a collection array. Try -f body.items" } }
+    if items.len() > 10000 { fail Problem { message: "Bulk limit is 10000 items" } }
+    let result: Map<str, BulkResource> = Map.new()
+    let names: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let raw = bulk_key(item, ["url", "uri", "self", "link"])
+        if raw.is_empty() { raw = bulk_template(checkout.template, item)? }
+        if raw.is_empty() || raw.len() > 8192 || raw.contains("\\") {
+            fail Problem { message: "Each item needs a URL or --url-template" }
+        }
+        for segment in raw.split("/") {
+            let decoded = ""
+            std.url.decode_segment(segment, mut decoded) catch { _ => fail Problem { message: "Invalid URL escape" } }
+            if decoded == ".." || decoded.contains("/") || decoded.contains("\\") {
+                fail Problem { message: "Resource URL contains an unsafe path segment" }
+            }
+        }
+        let link = std.url.resolve(checkout.url, raw) catch { _ => fail Problem { message: "Invalid resource URL" } }
+        let url = link.href()
+        let path = bulk_filename(checkout.url, url)?
+        if !names.insert(std.text.ascii_lower_str(path)) { fail Problem { message: "Duplicate bulk filename $path" } }
+        let version = bulk_key(item, ["version", "etag", "last_modified", "lastModified", "modified"])
+        result.insert(move path, BulkResource { url, version })
+    }
+    result
+}
+
+priv fn bulk_text(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 32 * 1024 * 1024)?
+    data.to_str() catch { _ => fail Problem { message: "Expected UTF-8 in $path" } }
+}
+
+priv fn bulk_file(path: str) -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        err => fail err,
+    }
+    if !(stat.kind is .File) || stat.nlink > 1 { fail Problem { message: "Refusing linked or special file $path" } }
+    true
+}
+
+priv fn bulk_snapshot(base: str, path: str) -> Option<BulkSnapshot>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let cache = ".rshbulk/$path"
+    if !bulk_file(cache)? { return .None }
+    let invalid = Problem { message: "Invalid bulk baseline for $path" }
+    let saved = std.json.decode<BulkSnapshot>(bulk_text(cache)?) catch { _ => fail invalid }
+    if bulk_filename(base, saved.resource.url)? != path { fail invalid }
+    .Some(move saved)
+}
+
+priv fn bulk_json(text: str) -> str fails { Problem } {
+    let pretty = std.json.format_pretty(text) catch { _ => fail Problem { message: "Invalid bulk JSON" } }
+    if pretty.len() > 8 * 1024 * 1024 { fail Problem { message: "Bulk resource exceeds 8 MiB" } }
+    "$pretty\n"
+}
+
+priv fn bulk_get(resource: BulkResource, opts: Options) -> BulkSnapshot
+    needs { http.Client, std.sys.Stdio } fails { Problem } {
+    let resp = send(request(.Get, resource.url, opts, .Empty)?, opts.verbose)?
+    if !resp.is_ok() { fail Problem { message: "Resource returned HTTP ${resp.status}" } }
+    BulkSnapshot {
+        resource: resource.clone(), etag: resp.header("ETag") ?? "",
+        modified: resp.header("Last-Modified") ?? "", body: bulk_json(response_text(resp)?)?,
+    }
+}
+
+priv fn bulk_matches(body: str, expr: str) -> bool fails { Problem } {
+    if expr.is_empty() { return true }
+    let data = std.json.Value.parse(body) catch { _ => fail Problem { message: "Cannot match invalid JSON" } }
+    for op in [" contains ", " == ", " != "] {
+        if (try expr.split_once(op)) is .Ok(parts) {
+            let value = walk(data, parts.before.trim())?
+            let raw = parts.after.trim()
+            let expected = std.json.Value.parse(raw) ?? std.json.Value.Str { value: raw.clone() }
+            if op == " contains " { return plain(value).contains(plain(expected)) }
+            return (value == expected) == (op == " == ")
+        }
+    }
+    fail Problem { message: "Use --match 'field == value', 'field != value' or 'field contains text'" }
+}
+
+priv fn bulk_write(path: str, text: str, existed: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if existed { return std.sys.Fs.write_atomic(path, text)? }
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, text)?
+}
+
+priv fn bulk_print(opts: Options, line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !opts.silent { std.sys.Stdio.write_out("$line\n")? }
+}
+
+// A response ETag can be used as If-Match only if it is a strong, single tag.
+priv fn bulk_guard(mut req: http.ClientRequest, saved: BulkSnapshot, current: BulkResource) fails { Problem } {
+    let bad = Problem { message: "Invalid validator in bulk metadata" }
+    let tag = saved.etag
+    if tag.len() >= 2 && tag.starts_with("\"") && tag.ends_with("\"") && !tag[1..tag.len()-1].contains("\"") {
+        req.headers.set("If-Match", tag) catch { _ => fail bad }
+    } else if !saved.modified.is_empty() {
+        req.headers.set("If-Unmodified-Since", saved.modified) catch { _ => fail bad }
+    } else if current.version.is_empty() || current.version != saved.resource.version {
+        fail Problem { message: "Push refused. No matching version or usable validator. Review before --force" }
+    }
+}
+
+priv fn bulk_upload(opts: Options, path: str, local: str, saved: Option<BulkSnapshot>, current: Option<BulkResource>, base: str)
+    -> str needs { http.Client, std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let deleting = local.is_empty()
+    let method: http.Method = if deleting { .Delete } else { .Put }
+    let body: http.ClientBody = if deleting { .Empty } else { .Json { data: bulk_json(local)? } }
+    let target: str = ""
+    if saved is .Some(old) {
+        let .Some(now) = current else { fail Problem { message: "Remote resource disappeared. Refusing to push $path" } }
+        if old.resource.url != now.url { fail Problem { message: "Resource URL changed for $path" } }
+        target = now.url.clone()
+    } else {
+        if current.is_some() || deleting || path.contains("%") {
+            fail Problem { message: "Cannot create $path. Check the name and pull first" }
+        }
+        let prefix = if base.ends_with("/") { base.clone() } else { "$base/" }
+        target = "$prefix${path[0..path.len()-5]}"
+        if bulk_filename(base, target)? != path { fail Problem { message: "Invalid new resource name" } }
+    }
+    let req = request(method, target, opts, move body)?
+    if saved is .None {
+        req.headers.set("If-None-Match", "*") catch { _ => fail Problem { message: "Invalid creation guard" } }
+    } else if !opts.force && saved is .Some(old) && current is .Some(now) {
+        bulk_guard(mut req, old, now)?
+    }
+    let resp = send(req, opts.verbose)?
+    if !resp.is_ok() || resp.status == 202 {
+        fail Problem { message: "Push of $path was not confirmed (HTTP ${resp.status})" }
+    }
+    if deleting {
+        std.sys.Fs.remove(".rshbulk/$path")?
+        return "deleted"
+    }
+    // Never reuse a pre-write validator. Fetch the server's canonical representation.
+    let next = bulk_get(BulkResource { url: move target, version: "" }, opts)?
+    // Keep local edits intact even if the server responds with an older copy.
+    std.sys.Fs.write_atomic(".rshbulk/$path", std.json.encode(next))?
+    if saved.is_none() { "created" } else { "updated" }
+}
+
+priv fn bulk_paths(opts: Options, index: Map<str, BulkResource>) -> Vec<str>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let paths: Vec<str> = []
+    let names: Set<str> = Set.new()
+    if opts.words.len() > 2 && opts.words[1] != "init" {
+        for i in 2..opts.words.len() {
+            let path = opts.words[i]
+            if !bulk_safe(path) || !path.ends_with(".json") || !names.insert(std.text.ascii_lower_str(path)) {
+                fail Problem { message: "Use unique local JSON filenames without directories" }
+            }
+            paths.push(path.clone())
+        }
+    } else {
+        for file in std.sys.Fs.list(".rshbulk")? {
+            if !file.name.ends_with(".json") { continue }
+            if !bulk_safe(file.name) || !names.insert(std.text.ascii_lower_str(file.name)) {
+                fail Problem { message: "Unexpected or duplicate filename in .rshbulk" }
+            }
+            paths.push(file.name.clone())
+        }
+        for path in index.keys_view() {
+            if !names.insert(std.text.ascii_lower_str(path)) {
+                if !paths.contains(path) { fail Problem { message: "Conflicting bulk filename $path" } }
+            } else { paths.push(path.clone()) }
+        }
+    }
+    paths.sort()
+    paths
+}
+
+priv fn bulk_process(opts: Options, command: str, checkout: BulkCheckout, index: Map<str, BulkResource>) -> u8
+    needs { std.sys.Fs, http.Client, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let skipped: u64 = 0
+    let changed: u64 = 0
+    let explicit = opts.words.len() > 2 && command != "init"
+    for path in bulk_paths(opts, index)? {
+        let saved = bulk_snapshot(checkout.url, path)?
+        let current = index.lookup(path)
+        let exists = bulk_file(path)?
+        if saved.is_none() && !explicit && !(command is "pull" | "init") {
+            if command is "status" | "diff" { bulk_print(opts, "remote added $path")? }
+            continue
+        }
+        if saved.is_none() && explicit && command != "push" { fail Problem { message: "Untracked file $path" } }
+        if saved.is_none() && exists && !explicit {
+            bulk_print(opts, "skipped existing file $path")?
+            skipped += 1
+            continue
+        }
+        let local = if exists { bulk_text(path)? } else { "" }
+        if exists && !bulk_matches(local, opts.match_expr)? { continue }
+        if !exists && !opts.match_expr.is_empty() { continue }
+        if command == "list" {
+            if !exists { continue }
+            bulk_print(opts, path)?
+            if !opts.filter.is_empty() {
+                let value = std.json.Value.parse(local) catch { _ => fail Problem { message: "Invalid JSON in $path" } }
+                bulk_print(opts, walk(value, opts.filter)?.encode())?
+            }
+            continue
+        }
+        if command == "reset" {
+            if saved is .Some(previous) {
+                bulk_write(path, previous.body, exists)?
+                bulk_print(opts, "reset $path")?
+            }
+            continue
+        }
+        let local_diff = ""
+        let remote_state = "added"
+        if saved is .Some(previous) {
+            local_diff = if !exists { "removed" } else { compare_json(previous.body, local, [])? }
+            if current is .Some(now) {
+                if now.url != previous.resource.url { fail Problem { message: "Resource URL changed for $path" } }
+                remote_state = if now.version.is_empty() || previous.resource.version.is_empty() {
+                    if command == "status" && compare_json(previous.body, bulk_get(now, opts)?.body, [])?.is_empty() {
+                        ""
+                    } else { "modified" }
+                } else if now.version == previous.resource.version { "" } else { "modified" }
+            } else { remote_state = "removed" }
+        }
+        if command == "status" {
+            if !local_diff.is_empty() { bulk_print(opts, if exists { "local modified $path" } else { "local removed $path" })? }
+            if !remote_state.is_empty() { bulk_print(opts, "remote $remote_state $path")? }
+        } else if command == "diff" {
+            let delta = local_diff.clone()
+            if opts.remote && saved is .Some(previous) {
+                delta = if current is .Some(now) { compare_json(previous.body, bulk_get(now, opts)?.body, [])? } else { "removed" }
+            }
+            if !delta.is_empty() { bulk_print(opts, "$path\n$delta")? }
+        } else if command == "push" {
+            if local_diff.is_empty() && saved.is_some() { continue }
+            if !exists && !explicit {
+                bulk_print(opts, "skipped missing $path. Use bulk push $path to delete it remotely")?
+                skipped += 1
+                continue
+            }
+            let result = bulk_upload(opts, path, local, saved, current, checkout.url)?
+            bulk_print(opts, "$result $path")?
+            changed += 1
+        } else if !remote_state.is_empty() {
+            if !local_diff.is_empty() {
+                bulk_print(opts, "skipped local changes in $path")?
+                skipped += 1
+                continue
+            }
+            let .Some(now) = current else {
+                bulk_print(opts, "remote removed $path, kept local copy")?
+                skipped += 1
+                continue
+            }
+            let fresh = bulk_get(now, opts)?
+            if exists && bulk_text(path)? != local { fail Problem { message: "$path changed during pull" } }
+            bulk_write(path, fresh.body, exists)?
+            std.sys.Fs.write_atomic(".rshbulk/$path", std.json.encode(fresh))?
+            bulk_print(opts, "pulled $path")?
+            changed += 1
+        }
+    }
+    if command is "pull" | "init" | "push" { bulk_print(opts, "$changed changed, $skipped skipped")? }
+    if skipped > 0 { 1 } else { 0 }
+}
+
+fn bulk(opts: Options) -> u8
+    needs { std.sys.Fs, http.Client, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let n = opts.words.len()
+    if opts.help || n < 2 {
+        std.sys.Stdio.write_out("""
+        bloody-restish bulk init URL [-f body.items] [--url-template '/books/{id}']
+        bloody-restish bulk list [-f title] [--match 'id == 3']
+        bloody-restish bulk status | pull
+        bloody-restish bulk diff [FILE.json ...] [--remote] [--match EXPR]
+        bloody-restish bulk reset [FILE.json ...] [--match EXPR]
+        bloody-restish bulk push [FILE.json ...] [--force]
+
+        Use a dedicated checkout directory. Each resource gets one local JSON file.
+        Pull preserves local edits. Reset restores saved copies and discards edits.
+        Push updates tracked edits. Name a new or missing file explicitly to create
+        or delete it on the server. Use --force to bypass update and delete guards.
+        """)?
+        return 0
+    }
+    let command = match opts.words[1] {
+        "ls" => "list", "st" => "status", other => other.clone(),
+    }
+    if !(command is "init" | "list" | "status" | "diff" | "reset" | "pull" | "push")
+        || (command == "init" && n != 3) || ((command is "status" | "pull" | "list") && n != 2)
+        || (opts.force && command != "push") || (opts.remote && command != "diff")
+        || (!opts.url_template.is_empty() && command != "init")
+        || (!opts.filter.is_empty() && !(command is "init" | "list"))
+        || (!opts.match_expr.is_empty() && !(command is "list" | "diff" | "reset"))
+        || !opts.query.is_empty() || opts.data.is_some() {
+        fail Problem { message: "Invalid bulk arguments. See bulk --help" }
+    }
+    for header in opts.headers {
+        let name = std.text.ascii_lower_str(header.split(":")[0].trim())
+        if name.starts_with("if-") || name is "x-http-method" | "x-http-method-override" | "x-method-override" {
+            fail Problem { message: "Bulk manages its own HTTP methods and preconditions" }
+        }
+    }
+    let meta = ".rshbulk/meta"
+    if command == "init" {
+        if std.sys.Fs.exists(".rshbulk")? { fail Problem { message: "Bulk checkout already exists" } }
+        let url = url_for(opts.words[2])?
+        if url.contains("?") { fail Problem { message: "Bulk checkout URLs cannot have query strings" } }
+        let checkout = BulkCheckout { url, filter: opts.filter.clone(), template: opts.url_template.clone() }
+        let index = bulk_index(checkout, opts)?
+        std.sys.Fs.create_dir(".rshbulk")?
+        std.sys.Fs.write_atomic(meta, std.json.encode(checkout))?
+        return bulk_process(opts, command, checkout, index)?
+    }
+    if !std.sys.Fs.exists(".rshbulk")? || !(std.sys.Fs.lstat(".rshbulk")?.kind is .Dir) || !bulk_file(meta)? {
+        fail Problem { message: "No bulk checkout here. Use bulk init URL first" }
+    }
+    let bad = Problem { message: "Invalid bulk metadata" }
+    let checkout = std.json.decode<BulkCheckout>(bulk_text(meta)?) catch { _ => fail bad }
+    if url_for(checkout.url)? != checkout.url || checkout.url.contains("?") { fail bad }
+    let offline = (command is "list" | "reset") || (command == "diff" && !opts.remote)
+    let index = if offline { Map.new<str, BulkResource>() } else { bulk_index(checkout, opts)? }
+    bulk_process(opts, command, checkout, index)?
+}

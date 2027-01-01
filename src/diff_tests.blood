@@ -1,0 +1,44 @@
+namespace bloody_restish
+
+test "compares JSON by structure and decoded strings" {
+    let a = r#"{"nested":{"b":"a","a":false},"nums":[1,2,null]}"#
+    let b = r#"{"nums": [1,2,null], "nested": {"a":false,"b":"\u0061"}}"#
+    assert compare_json(a, b, [])? == ""
+    assert compare_json("9007199254740992", "9007199254740993", [])? == "~ \"\"\n"
+    assert compare_json("1", "1.0", [])? == "~ \"\"\n"
+}
+
+test "reports changed paths in key order without values" {
+    let a = r#"{"z":true,"secret":"password","a":{"k":1}}"#
+    let b = r#"{"secret":"token","m":"value","a":null}"#
+    let changes = compare_json(a, b, [])?
+    assert changes == "~ \"/a\"\n+ \"/m\"\n~ \"/secret\"\n- \"/z\"\n"
+}
+
+test "keeps array positions and honours exact ignores for all edits" {
+    let a = r#"{"tags":[1,2,3],"meta":{"x":1},"metadata":"old"}"#
+    let b = r#"{"tags":[2,1],"meta":{"x":2},"metadata":"new","id":3}"#
+    let changes = compare_json(a, b, ["/meta", "/id", "/tags/1"])?
+    assert changes == "~ \"/metadata\"\n~ \"/tags/0\"\n- \"/tags/2\"\n"
+    assert compare_json("[]", "[1,2]", ["/0"])? == "+ \"/1\"\n"
+    assert compare_json(a, b, [""])? == ""
+}
+
+test "escapes JSON Pointer tokens and terminal controls" {
+    let a = r#"{"a/b":{"~x":1},"\n\u001b":1}"#
+    assert compare_json(a, "{}", [])? == "- \"/\\n\\u001b\"\n- \"/a~1b\"\n"
+    let b = r#"{"a/b":{"~x":2}}"#
+    assert compare_json(a, b, ["/a~1b/~0x"])? == "- \"/\\n\\u001b\"\n"
+}
+
+test "rejects malformed, ambiguous or excessively nested inputs" {
+    assert (try compare_json("bad", "0", [])).is_err()
+    assert (try compare_json("{}", "[", [])).is_err()
+    assert (try compare_json(r#"{"k":1,"k":2}"#, "{}", [])).is_err()
+    for path in ["no slash", "/dangling~", "/~2"] {
+        assert (try compare_json("1", "2", [path.clone()])).is_err()
+    }
+    let deep = "1"
+    for _ in 0..65 { deep = "[$deep]" }
+    assert (try compare_json(deep, "0", [])).is_err()
+}

@@ -1,0 +1,66 @@
+namespace bloody_restish
+
+priv fn profile_fixture() needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+    std.sys.Fs.make_dir_all(directory()?)?
+    let api = Connection { base: "https://prod.test", spec: "{}" }
+    std.sys.Fs.write_atomic(file_for("shop")?, std.json.encode(api))?
+}
+
+test "profiles attach only the selected environment token and never persist it" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        profile_fixture()?
+        std.sys.Env.Test.set("SHOP_TOKEN", "test-token")
+        let staging = Options { words: ["api", "profile", "shop", "staging", "https://staging.test/v2/"], token_env: "SHOP_TOKEN" }
+        assert save_profile(staging)? == 0
+        assert save_profile(Options { words: ["api", "profile", "shop", "local", "http://localhost:3000"] })? == 0
+        let config = read_text(profiles_path("shop")?)?
+        assert config.contains("SHOP_TOKEN") && !config.contains("test-token")
+        let opts = Options { profile: "staging" }
+        let target = profile_base("shop", "https://prod.test", mut opts)?
+        assert target == "https://staging.test/v2"
+        let req = request(.Get, "$target/pets", opts, .Empty)?
+        assert req.headers.get("Authorization") == .Some("Bearer test-token")
+        let local = Options { profile: "local" }
+        assert profile_base("shop", "", mut local)? == "http://localhost:3000"
+        assert local.headers.is_empty()
+        let plain = Options {}
+        assert profile_base("shop", "https://prod.test", mut plain)? == "https://prod.test"
+        assert plain.headers.is_empty()
+        clear_profiles("shop")?
+        assert !std.sys.Fs.exists(profiles_path("shop")?)?
+        assert std.sys.Fs.exists(file_for("shop")?)?
+    }
+}
+
+test "profile credentials require HTTPS and a valid reference" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        profile_fixture()?
+        for base in ["http://localhost", "https://user:pass@api.test", "https://api.test?key=x"] {
+            let opts = Options { words: ["api", "profile", "shop", "dev", base.clone()], token_env: "SHOP_TOKEN" }
+            let saved: Option<u8> = try save_profile(opts)
+            assert saved.is_none()
+        }
+        for name in ["3BAD", "bad token", "A=1"] { assert (try check_profile("https://api.test", name)).is_err() }
+        assert (try profiles_path("../shop")).is_err()
+        assert !std.sys.Fs.exists(profiles_path("shop")?)?
+    }
+}
+
+test "profile lookup rejects missing tokens, control characters and duplicate authorisation" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        profile_fixture()?
+        let saved = Options { words: ["api", "profile", "shop", "dev", "https://api.test"], token_env: "SHOP_TOKEN" }
+        assert save_profile(saved)? == 0
+        let opts = Options { profile: "dev" }
+        let missing: Option<str> = try profile_base("shop", "", mut opts)
+        assert missing.is_none()
+        std.sys.Env.Test.set("SHOP_TOKEN", "ok\r\nX-Unwanted: 1")
+        let unsafe: Option<str> = try profile_base("shop", "", mut opts)
+        assert unsafe.is_none()
+        std.sys.Env.Test.set("SHOP_TOKEN", "abc")
+        opts.headers.push("aUthorization: Basic x")
+        let conflict: Option<str> = try profile_base("shop", "", mut opts)
+        assert conflict.is_none() && opts.headers.len() == 1
+    }
+}

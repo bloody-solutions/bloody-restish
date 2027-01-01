@@ -1,0 +1,103 @@
+namespace bloody_restish
+
+fn add_headers(mut req: http.ClientRequest, headers: Vec<str>) fails { Problem } {
+    let bad = Problem { message: "Invalid or reserved header. Use -H 'Name: value'" }
+    for header in headers {
+        let pair = header.split_once(":") catch { NotFound {} => fail bad }
+        if header.contains("\r") || header.contains("\n") { fail bad }
+        let value = pair.after.trim()
+        if !http.is_valid_request_header(pair.before, value) { fail bad }
+        req.headers.append(pair.before, value) catch { _ => fail bad }
+    }
+}
+
+fn request(method: http.Method, target: str, opts: Options, move body: http.ClientBody) -> http.ClientRequest fails { Problem } {
+    let url = with_query(url_for(target)?, opts.query)?
+    let req = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout {
+        total_ms: opts.timeout_ms, headers_ms: opts.timeout_ms, idle_ms: opts.timeout_ms,
+        connect_ms: std.num.min(opts.timeout_ms, 10_000),
+    })
+    add_headers(mut req, opts.headers)?
+    if !req.headers.contains("User-Agent") {
+        req.headers.set("User-Agent", "bloody-restish/0.1.0") catch {
+            _ => fail Problem { message: "Invalid user agent" }
+        }
+    }
+    req.body = move body
+    req
+}
+
+// Keep credentials, paths, request bodies and query strings out of diagnostics.
+fn send(req: http.ClientRequest, verbose: bool) -> http.ClientResponse
+    needs { http.Client, std.sys.Stdio } fails { Problem } {
+    if verbose {
+        let url = std.url.parse(req.url) catch { std.Malformed { .. } => fail Problem { message: "Invalid URL" } }
+        std.sys.Stdio.eprintln("> ${http.method_name(req.method)} ${url.origin()} (${req.body.len()} bytes)")
+    }
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { kind, .. } => {
+            let why = match kind {
+                .Dns { .. } => "DNS lookup failed",
+                .Tls { .. } => "TLS handshake or certificate validation failed",
+                .Connect { .. } => "Connection failed",
+                .Timeout { .. } => "Request timed out",
+                .InvalidHeader { .. } => "Invalid request header",
+                .InvalidUrl { .. } => "Invalid request URL",
+                _ => "Request failed",
+            }
+            fail Problem { message: why }
+        },
+        http.ClientError.Response { kind, .. } => {
+            if kind is .BodyTooLarge { .. } { fail Problem { message: "Response exceeds 8 MiB" } }
+            fail Problem { message: "Failed to read the HTTP response" }
+        },
+    }
+    if verbose { std.sys.Stdio.eprintln("< HTTP ${resp.status} (${resp.body.len()} bytes)") }
+    resp
+}
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let file = std.sys.Fs.read_regular_bounded(path, 32 * 1024 * 1024)?
+    file.to_str() catch {
+        std.Malformed { .. } => fail Problem { message: "Expected a UTF-8 text file" },
+    }
+}
+
+fn stdin_bytes() -> Vec<u8> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(8 * 1024 * 1024)?
+    bytes.into_vec()
+}
+
+fn typed_body(move bytes: Vec<u8>) -> http.ClientBody {
+    if (try std.json.Doc.parse_bytes(bytes)).is_ok() {
+        let text = std.text.from_utf8(bytes) ?? ""
+        return .Json { data: move text }
+    }
+    .Bytes { data: move bytes }
+}
+
+fn status_code(status: u16, ignore: bool) -> u8 {
+    if ignore || status < 300 { 0 } else { (status / 100).to_u8() }
+}
+
+// Never replay a body or a mutating operation. If Retry-After is too far
+// away or uses an unrecognised format, return the response to the caller.
+fn fetch_request(req: http.ClientRequest, opts: Options) -> http.ClientResponse
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client }
+    fails { Problem, std.sys.IoError } {
+    let resp = cached_send(req, opts)?
+    if !(req.method is .Get | .Head | .Options) || !req.body.is_empty() { return resp }
+    let delay: i64 = 200
+    for attempt in 0..opts.retries {
+        if !(resp.status is 429 | 502 | 503 | 504) { break }
+        let wait = if resp.header("Retry-After") is .Some(header) {
+            let n = std.num.parse_u64(header.trim()) ?? 31
+            if n > 30 { break }
+            n.to_i64() * 1000
+        } else { delay }
+        std.time.sleep(std.time.millis(wait))
+        resp = send(req, opts.verbose)?
+        delay *= 2
+    }
+    resp
+}

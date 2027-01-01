@@ -1,0 +1,108 @@
+namespace bloody_restish
+
+// Normalise simple jq-style pipelines to the same array-preserving shorthand.
+// .body.items | map(.name) and .body.items[] | .name both mean items[].name.
+priv fn projection_path(filter: str) -> str fails { Problem } {
+    let bad = Problem { message: "Invalid filter. Try body.items[].{id,name}" }
+    if filter.len() > 4096 { fail Problem { message: "Filter exceeds 4096 bytes" } }
+    let path = ""
+    let stages = filter.split("|")
+    if stages.len() > 16 { fail bad }
+    for i in 0..stages.len() {
+        let step = stages[i].trim()
+        if step.is_empty() { fail bad }
+        if step.starts_with("map(") && step.ends_with(")") {
+            path.push("[]")
+            step = step[4..step.len()-1].trim()
+            if step.is_empty() { fail bad }
+        } else if i > 0 && !step.starts_with(".") && !step.starts_with("{") {
+            fail bad
+        }
+        if step == "." { continue }
+        if step.starts_with(".") { step = step.strip_prefix(".") ?? "" }
+        if step.starts_with(".") || step.contains("(") || step.contains(")") { fail bad }
+        if i == 0 && path.is_empty() {
+            if step == "body" { continue }
+            if step.starts_with("body.") {
+                step = step.strip_prefix("body.") ?? ""
+                if step.is_empty() || step.starts_with(".") || step.starts_with("[") { fail bad }
+            } else if step.starts_with("body[") { step = step.strip_prefix("body") ?? "" }
+        }
+        if !path.is_empty() && !step.starts_with("[") { path.push(".") }
+        path.push(step)
+    }
+    path
+}
+
+priv struct Projection {
+    paths: Vec<str> = [],
+    fields: Map<str, str> = Map.new(),
+    remaining: u64 = 250_000,
+    bytes: u64 = 16_777_216,
+}
+
+priv fn projection(filter: str) -> Projection fails { Problem } {
+    let bad = Problem { message: "Invalid projection. Try body.items[].{id, label: user.name}" }
+    let plan = Projection {}
+    let path = projection_path(filter)?
+    if (try path.find("{")) is .Ok(start) {
+        if !path.ends_with("}") || (start > 0 && path.byte(start-1) != '.') { fail bad }
+        let fields = path[start+1..path.len()-1].clone().split(",")
+        if fields.len() > 64 { fail Problem { message: "Select at most 64 fields" } }
+        for item in fields {
+            if item.contains("{") || item.contains("}") || item.contains("[]") { fail bad }
+            let key = item.trim()
+            let source = key.clone()
+            if (try item.split_once(":")) is .Ok(pair) {
+                key = pair.before.trim()
+                source = pair.after.trim()
+            }
+            if source.starts_with(".") { source = source.strip_prefix(".") ?? "" }
+            if key.is_empty() || source.is_empty() || source.contains(":") || plan.fields.contains(key) { fail bad }
+            plan.fields.insert(move key, move source)
+        }
+        path = if start == 0 { "" } else { path[0..start-1].clone() }
+    }
+    if path.contains("}") || path.contains("..") || path.ends_with(".") || path.contains(".[") { fail bad }
+    let parts = path.split("[]")
+    if parts.len() > 13 { fail Problem { message: "Use at most 12 array projections" } }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if i > 0 && !part.is_empty() && !part.starts_with(".") && !part.starts_with("[") { fail bad }
+        plan.paths.push(part.strip_prefix(".") ?? part.clone())
+    }
+    plan
+}
+
+priv fn Projection.apply(mut plan: Projection, root: std.json.Value, index: u64) -> std.json.Value fails { Problem } {
+    let large = Problem { message: "Projection too large. Select fewer fields or items" }
+    let value = walk(root, plan.paths[index])?
+    if index + 1 < plan.paths.len() {
+        let .List { items } = value else { fail Problem { message: "Expected an array at []" } }
+        if items.len() > plan.remaining { fail large }
+        plan.remaining -= items.len()
+        let result = std.buf.new<std.json.Value>()
+        for i in 0..items.len() { result.push(plan.apply(items.get(i), index + 1)?) }
+        return .List { items: move result }
+    }
+    if plan.fields.is_empty() { return value }
+    if plan.fields.len() > plan.remaining { fail large }
+    plan.remaining -= plan.fields.len()
+    let object = std.json.object()
+    for key in plan.fields.keys_view() {
+        let selected = walk(value, plan.fields.get(key) ?? "")?
+        let size = selected.encode().len() + std.json.encode(key).len() + 2
+        if size > plan.bytes { fail large }
+        plan.bytes -= size
+        object.keys.push(key.clone())
+        object.values.push(move selected)
+    }
+    object.finish()
+}
+
+/// Select paths such as items[0].name, items[].name and items[].{id, label: user.name}.
+/// Each [] keeps an array dimension. A final object projection keeps the requested key order.
+fn project(body: std.json.Value, filter: str) -> std.json.Value fails { Problem } {
+    let plan = projection(filter)?
+    plan.apply(body, 0)?
+}

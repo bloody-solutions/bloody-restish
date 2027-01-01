@@ -1,0 +1,58 @@
+namespace bloody_restish
+
+test "separate fields and typed shorthand values" {
+    let output = shorthand(["name:Tea", "done:true", "amount:-12.50", "extra:null"])?
+    assert output == r#"{"name":"Tea","done":true,"amount":-12.50,"extra":null}"#
+}
+
+test "comma-separated nested fields and repeated appends" {
+    let result = shorthand(["name: Alice, tags[]: apples, tags[]: pears, user.id: 123"])?
+    assert result == r#"{"name":"Alice","tags":["apples","pears"],"user":{"id":123}}"#
+}
+
+test "nested array positions can share one object" {
+    let result = shorthand(["items[0].name: first", "items[0].id: 1", "items[1].name: second"])?
+    assert result == r#"{"items":[{"name":"first","id":1},{"name":"second"}]}"#
+}
+
+test "quoted strings, literal keys and UTF-8" {
+    let result = shorthand([r#"name: "Éva, \"Hi\"", "a.b": "true", empty: "", text: O'Brien, literal: @path"#])?
+    assert result == r#"{"name":"Éva, \"Hi\"","a.b":"true","empty":"","text":"O'Brien","literal":"@path"}"#
+}
+
+test "grouped fields and literal JSON containers" {
+    let result = shorthand([r#"base{one:1,two.three:3}, raw: {"id":5,"items":[1, "two", false, {}, []]}"#])?
+    assert result == r#"{"base":{"one":1,"two":{"three":3}},"raw":{"id":5,"items":[1,"two",false,{},[]]}}"#
+}
+
+test "invalid or conflicting shorthand fails cleanly" {
+    for input in ["", "name", ":bad", "one:", "one..two:a", "one:1,", "x[0:0", "x[-1]:1",
+                  "a[184467440737095516160]:0", "a[3]:1", "a:1,a:2", "a:1,a.b:2", "a.b:2,a[]:1",
+                  "a:1]", "a:[1,", "a:[1,]", "a:{k:1", "a:\"oops", "a: \"x\"extra"] {
+        assert (try shorthand([input.clone()])).is_err()
+    }
+    assert (try shorthand([])).is_err()
+}
+
+test "shorthand rejects deep nesting" {
+    let deep = "key:"
+    for i in 0..40 { deep.push("[") }
+    deep.push("0")
+    for i in 0..40 { deep.push("]") }
+    assert (try shorthand([deep])).is_err()
+    let path = "root"
+    for i in 0..40 { path.push(".child") }
+    path.push(":1")
+    assert (try shorthand([path])).is_err()
+}
+
+test "quoted punctuation cannot create extra assignments" {
+    let result = shorthand([r#"name: "a,admin:true}", items[][]: 1, items[0][]: 2"#])?
+    assert result == r#"{"name":"a,admin:true}","items":[[1,2]]}"#
+}
+
+test "oversized shorthand is rejected" {
+    let too_large = "key:"
+    for i in 0..16384 { too_large.push("0123456789abcdef") }
+    assert (try shorthand([too_large])).is_err()
+}

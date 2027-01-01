@@ -1,0 +1,260 @@
+namespace bloody_restish
+
+// CSV columns stay strings. Preserve leading zeroes, dates and empty fields.
+fn csv_decode(text: str) -> std.json.Value fails { Problem } {
+    let opts = csv.Options { strict_quotes: true, max_fields_per_row: 1024 }
+    let cursor = csv.Cursor.new(csv.bom_len(text), 1)
+    let record = csv.OwnedRecord.new()
+    let keys: Vec<str> = []
+    let rows = std.buf.new<std.json.Value>()
+    let header_bytes: u64 = 0
+    loop {
+        let next = cursor.next_record(text, opts, mut record) catch {
+            e => fail Problem { message: "Invalid CSV: $e" }
+        }
+        let .Some(row) = next else { break }
+        if row.fields == 0 { continue }
+        if keys.is_empty() {
+            for i in 0..row.fields {
+                let key = std.text.from_utf8_lossy(record.field(i))
+                if key.is_empty() || keys.contains(key) {
+                    fail Problem { message: "CSV headers must be non-empty and unique" }
+                }
+                header_bytes += key.len()
+                keys.push(move key)
+            }
+            continue
+        }
+        if row.fields != keys.len() {
+            fail Problem { message: "CSV row ${rows.len() + 1} has ${row.fields} fields, expected ${keys.len()}" }
+        }
+        // Repeating long header names can expand a small CSV into enormous JSON.
+        if (header_bytes + 32 * keys.len()) * (rows.len() + 1) > 32 * 1024 * 1024 {
+            fail Problem { message: "CSV expands to too much JSON" }
+        }
+        let obj = std.json.object()
+        for i in 0..keys.len() {
+            obj.push(keys[i], .Str { value: std.text.from_utf8_lossy(record.field(i)) })
+        }
+        rows.push(obj.finish())
+    }
+    .List { items: move rows }
+}
+
+priv struct CsvSession {
+    columns: Vec<str> = [],
+    warned: Set<str> = Set.new(),
+    row: u64 = 0,
+    warnings: str = "",
+}
+
+priv fn csv_cell(mut out: std.bytes.Bytes, s: str) {
+    // Match Go's CSV quoting of leading whitespace and the COPY end marker.
+    if s == "\\." || (!s.is_empty() && std.text.is_whitespace(std.text.decode_char(s, 0).c)) {
+        out.push_byte('"')
+        out.push_str(s.replace("\"", "\"\""))
+        out.push_byte('"')
+    } else { csv.write_field(mut out, s, csv.Options.rfc4180()) }
+}
+
+priv fn csv_row(body: std.json.Value, i: u64) -> view std.json.Value from { body } fails { Problem } {
+    if body.is_object() { return body }
+    if body.at_view(i) is .Some(row) && row.is_object() { return row }
+    fail Problem { message: "CSV expects an object at row $i" }
+}
+
+// The first non-empty batch fixes the sorted schema. Later pages cannot
+// rewrite a header already on stdout, so report each new key once.
+priv fn csv_batch(mut session: CsvSession, body: std.json.Value) -> str fails { Problem } {
+    if body.is_null() { return "" }
+    if !body.is_array() && !body.is_object() {
+        fail Problem { message: "CSV expects an object or array of objects" }
+    }
+    let count = if body.is_array() { body.len() } else { 1u64 }
+    if count == 0 { return "" }
+    let first = session.row == 0
+    let out = std.bytes.Bytes.new()
+    for i in 0..count {
+        let row = csv_row(body, i)?
+        let extras: Vec<str> = []
+        if row is .Object { keys, .. } {
+            for k in 0..keys.len() {
+                let key = keys.get(k).clone()
+                if session.columns.contains(key) { continue }
+                if first {
+                    if session.columns.len() >= 1024 { fail Problem { message: "Too many CSV columns" } }
+                    session.columns.push(key.clone())
+                } else if session.warned.insert(key.clone()) {
+                    extras.push(std.text.escape_term_hazards(key))
+                }
+            }
+        }
+        if !extras.is_empty() {
+            extras.sort()
+            let names = std.text.join(extras, ", ")
+            session.warnings.push("warning: csv formatter ignoring fields not present in header at row ${session.row + i + 1}: $names\n")
+        }
+    }
+    if session.columns.len() * count > 1_000_000 { fail Problem { message: "Too many CSV cells" } }
+    if first {
+        session.columns.sort()
+        for j in 0..session.columns.len() {
+            if j != 0 { out.push_byte(',') }
+            csv_cell(mut out, session.columns[j])
+        }
+        out.push_byte('\n')
+    }
+    for i in 0..count {
+        let row = csv_row(body, i)?
+        for j in 0..session.columns.len() {
+            if j != 0 { out.push_byte(',') }
+            if row.get_view(session.columns[j]) is .Some(cell) && !cell.is_null() {
+                csv_cell(mut out, cell.as_str() ?? cell.encode())
+            }
+        }
+        out.push_byte('\n')
+    }
+    session.row += count
+    out.to_str() catch { std.Malformed { .. } => fail Problem { message: "Invalid UTF-8 in CSV output" } }
+}
+
+fn csv_encode(v: std.json.Value) -> str fails { Problem } {
+    let session = CsvSession {}
+    csv_batch(mut session, v)?
+}
+
+// Formatter hooks exchange self-delimiting CBOR items on stdin and plain CSV on stdout.
+priv fn csv_json(v: cbor.Value) -> std.json.Value fails { Problem } {
+    match v {
+        .Null | .Undefined => .Null,
+        .Unsigned { v: n } => std.json.Value.from_u64(n),
+        .Negative { v: n } => {
+            let text = if n == std.u64.MAX { "-18446744073709551616" } else { "-${n+1}" }
+            .Number { value: std.json.Number { text } }
+        },
+        .Float { v: n } => {
+            if !std.f64.is_finite(n) { fail Problem { message: "Invalid CSV number" } }
+            let s = std.json.encode(n)
+            let text = if s.ends_with(".0") { s[0..s.len()-2].clone() } else { s.clone() }
+            .Number { value: std.json.Number { text } }
+        },
+        .Text { v: s } => .Str { value: s.clone() },
+        .Bytes { v: bytes } => .Str { value: std.enc.base64_str(bytes, .Standard) },
+        .Bool { v: flag } => .Bool { value: flag },
+        .Array { items } => {
+            let values = std.buf.new<std.json.Value>()
+            for item in items { values.push(csv_json(item)?) }
+            .List { items: move values }
+        },
+        .Map { entries } => {
+            let obj = std.json.object()
+            for item in entries {
+                let .Text { v: key } = item.key else { fail Problem { message: "Expected a text key" } }
+                obj.push(key, csv_json(item.value)?)
+            }
+            obj.finish()
+        },
+        .Tag { value, .. } => csv_json(value.view())?,
+        .Simple { .. } => fail Problem { message: "Unsupported CBOR simple value" },
+    }
+}
+
+priv fn csv_event(mut session: CsvSession, msg: cbor.Value, start: bool) -> bool
+    needs { std.sys.Stdio } fails { Problem, std.sys.IoError }
+{
+    if msg.get_text("type") != .Some(.Text { v: "formatter" }) ||
+       msg.get_text("format") != .Some(.Text { v: "csv" }) {
+        fail Problem { message: "Expected a CSV formatter request" }
+    }
+    let .Some(.Text { v: event }) = msg.get_text("event") else { fail Problem { message: "Missing CSV event" } }
+    if start && event != "start" { fail Problem { message: "Expected formatter start" } }
+    if event == "end" { return true }
+    if event != (if start { "start" } else { "item" }) { fail Problem { message: "Unexpected formatter event" } }
+    if msg.get_text("response") is .Some(resp) && resp.get_text("body") is .Some(body) {
+        let out = csv_batch(mut session, csv_json(body)?)?
+        if !session.warnings.is_empty() {
+            std.sys.Stdio.write_err_bytes(session.warnings)?
+            session.warnings.clear()
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+    false
+}
+
+priv fn csv_stream() needs { std.sys.Stdio } fails { Problem, std.sys.IoError, cbor.Error } {
+    let scanner = cbor.StreamDecoder.with_options(cbor.Options {
+        allow_trailing: true, max_depth: 16, max_bytes: std.u64.MAX, max_items: std.u64.MAX,
+    })
+    let session = CsvSession {}
+    let pending = std.bytes.Bytes.new()
+    let consumed: u64 = 0
+    loop {
+        let before = pending.len()
+        if std.sys.Stdio.read_in_max(mut pending, 16384)? == 0 { fail Problem { message: "Missing formatter end" } }
+        scanner.push(pending.view_range(before, pending.len()))?
+        let pos: u64 = 0
+        while scanner.next()? is .Event { .. } {
+            if scanner.depth() != 0 { continue }
+            let end = scanner.offset() - consumed
+            let msg = cbor.decode_with(pending.view_range(pos, end), cbor.Options { max_depth: 16 })?
+            if csv_event(mut session, msg, consumed + pos == 0)? { return }
+            pos = end
+        }
+        pending.consume(pos)
+        consumed += pos
+        if pending.len() > 16 * 1024 * 1024 { fail Problem { message: "CSV plugin message too large" } }
+    }
+}
+
+priv fn csv_discovery(commands: bool) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    if commands {
+        e.map(2)
+        e.text("protocol_version"); e.u64(1)
+        e.text("commands"); e.array(0)
+    } else {
+        e.map(6)
+        e.text("name"); e.text("csv")
+        e.text("version"); e.text("1.0.0")
+        e.text("description"); e.text("Render objects and arrays of objects as CSV")
+        e.text("restish_api_version"); e.u64(2)
+        e.text("hooks"); e.array(1); e.text("formatter")
+        e.text("formatter_names"); e.array(1); e.text("csv")
+    }
+    e.finish()
+}
+
+fn csv_plugin(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    for arg in args {
+        if arg is "--rsh-plugin-manifest" | "--rsh-plugin-commands" {
+            std.sys.Stdio.write_out(csv_discovery(arg == "--rsh-plugin-commands"))?
+            return 0
+        }
+        if arg is "-h" | "--help" {
+            std.sys.Stdio.write_out("csv --encode  JSON objects to CSV\ncsv --decode  CSV to JSON strings\ncsv           Restish formatter on stdin (CBOR)\n")?
+            return 0
+        }
+        if arg is "--encode" | "--decode" {
+            let bytes = std.sys.Stdio.read_all_bytes(8 * 1024 * 1024)?
+            let text = bytes.to_str() catch {
+                std.Malformed { .. } => fail Problem { message: "Expected UTF-8 input" }
+            }
+            if arg == "--decode" {
+                let data = csv_decode(text)?.encode()
+                std.sys.Stdio.write_out("$data\n")?
+            } else {
+                let data = std.json.Value.parse(text) catch {
+                    std.json.Bad { .. } => fail Problem { message: "Expected JSON input" }
+                }
+                std.sys.Stdio.write_out(csv_encode(data)?)?
+            }
+            return 0
+        }
+        if !arg.starts_with("--rsh-") { fail Problem { message: "Use csv --encode or csv --decode" } }
+    }
+    csv_stream() catch {
+        cbor.Error { at, .. } => fail Problem { message: "Invalid formatter message at byte $at" },
+        _ => ?,
+    }
+    0
+}

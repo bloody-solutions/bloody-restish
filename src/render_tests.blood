@@ -1,0 +1,78 @@
+namespace bloody_restish
+
+priv fn rendered(body: str, filter: str, output: str) -> str fails { Problem, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let resp = http.ClientResponse { status: 200, body: std.bytes.of_str(body) }
+        render(resp, filter, output, false)?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+test "filter walks JSON objects and arrays" {
+    let body = r#"{"items":[{"name":"Tea"}]}"#
+    assert rendered(body, "body.items[0].name", "raw")? == "Tea"
+    assert rendered(body, "items[0].name", "")? == "Tea\n"
+    assert rendered(body, "items[0].name", "json")? == "\"Tea\"\n"
+    assert rendered("[[false]]", "body[0][0]", "")? == "false\n"
+    assert rendered("[null]", "[0]", "")? == "null\n"
+    let resp = http.ClientResponse { status: 200, body: std.bytes.of_str(body) }
+    for bad in ["body.", "items[0]name", "items[1]", "items[-1]", "items[0", "items..", "nope"] {
+        assert (try select_value(resp, bad)).is_err()
+    }
+}
+
+test "status and headers do not require a JSON body" {
+    let resp = http.ClientResponse { status: 404, method: .Head }
+    resp.headers.set("X-Name", "Tea")?
+    assert select_value(resp, "status")?.encode() == "404"
+    assert select_value(resp, "headers")?.encode() == r#"{"X-Name":"Tea"}"#
+    assert select_value(resp, "headers.x-name")?.as_str() == .Some("Tea")
+    provide { std.sys.Stdio.Capture } {
+        render(resp, "", "", false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "HTTP 404 Not Found\nX-Name: Tea\n\n"
+    }
+    resp.headers.append("x-name", "Chai")?
+    assert select_value(resp, "headers")?.encode() == r#"{"X-Name":["Tea","Chai"]}"#
+}
+
+test "pipes preserve bytes and include is explicit" {
+    let resp = http.ClientResponse { status: 200, body: [0, 255, 13, 10] }
+    assert (try response_text(resp)).is_err()
+    provide { std.sys.Stdio.Capture } {
+        for fmt in ["", "raw"] {
+            render(resp, "", fmt, false)?
+            assert std.sys.Stdio.Capture.stdout_bytes() == resp.body
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+        let ok = http.ClientResponse { status: 200, body: std.bytes.of_str("hi") }
+        render(ok, "", "", true)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "HTTP 200 OK\n\nhi"
+    }
+}
+
+test "terminals escape controls and pretty print JSON" {
+    let resp = http.ClientResponse { status: 200, body: std.bytes.of_str("{\"n\":1}") }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        render(resp, "", "", false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "HTTP 200 OK\n\n{\n  \"n\": 1\n}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let hazard = http.ClientResponse { status: 200, body: std.bytes.of_str(r#"{"x":"\u001b[31m"}"#) }
+        render(hazard, "x", "raw", false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "\\x1b[31m"
+    }
+}
+
+test "line output distinguishes strings from JSON" {
+    let data = r#"["Tea",true,{"a":1}]"#
+    assert rendered(data, "", "lines")? == "Tea\ntrue\n{\"a\":1}\n"
+    assert rendered(data, "", "ndjson")? == "\"Tea\"\ntrue\n{\"a\":1}\n"
+}
+
+test "tables align sparse records and CSV quotes embedded delimiters" {
+    let data = r#"[{"name":"Tea","n":1},{"name":"Chai","milk":true}]"#
+    assert rendered(data, "", "table")? == "name  n  milk\nTea   1  \nChai     true\n"
+    assert rendered(data, "", "csv")? == "milk,n,name\n,1,Tea\ntrue,,Chai\n"
+    assert rendered(r#"[{"a":"Tea, \"hot\""}]"#, "", "csv")? == "a\n\"Tea, \"\"hot\"\"\"\n"
+    assert (try grid(std.json.Value.parse("[1]")?, "")).is_err()
+}

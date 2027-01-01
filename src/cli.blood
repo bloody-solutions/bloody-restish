@@ -1,0 +1,172 @@
+namespace bloody_restish
+
+pub struct Problem { pub message: str }
+
+struct Options {
+    words: Vec<str> = [],
+    headers: Vec<str> = [],
+    query: Vec<str> = [],
+    data: Option<str> = .None,
+    filter: str = "",
+    output: str = "",
+    timeout_ms: u64 = 30_000,
+    include: bool = false,
+    ignore_status: bool = false,
+    verbose: bool = false,
+    silent: bool = false,
+    help: bool = false,
+    version: bool = false,
+    checks: Vec<Expectation> = [],
+    ca_cert: str = "",
+    spec: str = "",
+    ignore: Vec<str> = [],
+    url_template: str = "",
+    match_expr: str = "",
+    remote: bool = false,
+    force: bool = false,
+    no_paginate: bool = false,
+    max_pages: u64 = 25,
+    max_items: u64 = 0,
+    collect: bool = false,
+    no_cache: bool = false,
+    cache: bool = false,
+    retries: u64 = 0,
+    columns: str = "",
+    profile: str = "",
+    token_env: str = "",
+    oauth_url: str = "",
+    oauth_id: str = "",
+    oauth_secret: str = "",
+    oauth_scope: str = "",
+}
+
+fn parse_timeout(value: str) -> u64 fails { Problem } {
+    let ms = value.ends_with("ms")
+    let suffix: u64 = if ms { 2 } else if value.ends_with("s") { 1 } else { 0 }
+    let n = std.num.parse_u64(value[0..value.len() - suffix]) ?? 0
+    let scale: u64 = if ms { 1 } else { 1000 }
+    if n == 0 || n > 3_600_000 / scale {
+        fail Problem { message: "Use a timeout from 1ms to 3600s" }
+    }
+    n * scale
+}
+
+fn parse(args: Vec<str>) -> Options fails { Problem } {
+    let opts = Options {}
+    let i: u64 = 0
+    let flags = true
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !flags || !arg.starts_with("-") || arg == "-" {
+            opts.words.push(arg.clone())
+            continue
+        }
+        match arg {
+            "--" => { flags = false; continue },
+            "--version" => { opts.version = true; continue },
+            "-h" | "--help" | "--help-all" => { opts.help = true; continue },
+            "--rsh-no-paginate" => { opts.no_paginate = true; continue },
+            "--rsh-collect" => { opts.collect = true; continue },
+            "--cache" => { opts.cache = true; continue },
+            "--rsh-no-cache" => { opts.no_cache = true; continue },
+            "--remote" => { opts.remote = true; continue },
+            "--force" => { opts.force = true; continue },
+            "-i" | "--include" => { opts.include = true; continue },
+            "-S" | "--rsh-silent" => { opts.silent = true; continue },
+            "-v" | "--rsh-verbose" => { opts.verbose = true; continue },
+            "--rsh-status" => { opts.filter = "status"; continue },
+            "--rsh-headers" => { opts.filter = "headers"; continue },
+            "--rsh-ignore-status-code" => { opts.ignore_status = true; continue },
+            _ => (),
+        }
+        let eq = arg.find("=") ?? arg.len()
+        let key = arg[0..eq]
+        let value = if eq < arg.len() {
+            arg[eq + 1..arg.len()].clone()
+        } else {
+            if i == args.len() { fail Problem { message: "Unknown or incomplete option '$key'" } }
+            i += 1
+            args[i - 1].clone()
+        }
+        if value.is_empty() && key != "-d" && key != "--data" {
+            fail Problem { message: "Missing value for $key" }
+        }
+        match key {
+            "-H" | "--header" | "--rsh-header" => opts.headers.push(move value),
+            "-c" | "--rsh-content-type" => opts.headers.push("Content-Type: $value"),
+            "-q" | "--query" | "--rsh-query" => opts.query.push(move value),
+            "-f" | "--filter" | "--rsh-filter" => opts.filter = move value,
+            "-o" | "--output" | "--rsh-output-format" => opts.output = move value,
+            "-t" | "--timeout" | "--rsh-timeout" => opts.timeout_ms = parse_timeout(value)?,
+            "-d" | "--data" => {
+                if opts.data.is_some() { fail Problem { message: "Only one -d body is allowed" } }
+                opts.data = .Some(move value)
+            },
+            "--expect" => opts.checks.push(expectation(value)?),
+            "--rsh-ca-cert" => opts.ca_cert = move value,
+            "-p" | "--rsh-profile" => opts.profile = move value,
+            "--oauth-token-url" => opts.oauth_url = move value,
+            "--oauth-client-id-env" => opts.oauth_id = move value,
+            "--oauth-client-secret-env" => opts.oauth_secret = move value,
+            "--oauth-scope" => opts.oauth_scope = move value,
+            "--token-env" => opts.token_env = move value,
+            "--rsh-columns" => opts.columns = move value,
+            "--rsh-max-pages" | "--rsh-max-items" | "--rsh-retry" => {
+                let n = std.num.parse_u64(value) catch { _ => fail Problem { message: "Expected a number for $key" } }
+                if key == "--rsh-max-pages" { opts.max_pages = n }
+                else if key == "--rsh-max-items" { opts.max_items = n }
+                else if n > 5 { fail Problem { message: "At most five retries are allowed" } }
+                else { opts.retries = n }
+            },
+            "--rsh-filter-lang" => {
+                if !(value is "shorthand" | "jq") { fail Problem { message: "Use shorthand or jq" } }
+            },
+            "--url-template" => opts.url_template = move value,
+            "-m" | "--match" => opts.match_expr = move value,
+            "--spec" => opts.spec = move value,
+            "--ignore" => opts.ignore.push(move value),
+            _ => fail Problem { message: "Unknown option '$key'" },
+        }
+    }
+    opts
+}
+
+fn verb(word: str) -> Option<http.Method> {
+    match std.text.ascii_upper_str(word) {
+        "GET" => .Some(.Get),
+        "HEAD" => .Some(.Head),
+        "POST" => .Some(.Post),
+        "PUT" => .Some(.Put),
+        "PATCH" => .Some(.Patch),
+        "DELETE" => .Some(.Delete),
+        "OPTIONS" => .Some(.Options),
+        "QUERY" => .Some(.Query),
+        _ => .None,
+    }
+}
+
+// Parse strictly before normalisation, so whitespace and malformed hosts fail locally.
+fn url_for(target: str) -> str fails { Problem } {
+    let bad = Problem { message: "Expected an HTTP(S) URL without credentials or a fragment" }
+    let url = if target.contains("://") { target.clone() } else { "https://$target" }
+    let parsed = std.url.parse_view(url) catch { std.Malformed { .. } => fail bad }
+    if !(parsed.scheme is "https" | "http") || parsed.host.is_empty() ||
+        !parsed.userinfo.is_empty() || parsed.fragment.is_some() { fail bad }
+    let canonical = std.url.parse(url) catch { std.Malformed { .. } => fail bad }
+    canonical.href()
+}
+
+fn with_query(url: str, query: Vec<str>) -> str fails { Problem } {
+    let out = url.clone()
+    for arg in query {
+        let pair = arg.split_once("=") catch {
+            NotFound {} => fail Problem { message: "Use -q name=value" }
+        }
+        if pair.before.is_empty() { fail Problem { message: "Empty query parameter name" } }
+        let next = ""
+        std.url.push_with_query(mut next, out, pair.before, pair.after, .Percent)
+        out = move next
+    }
+    out
+}

@@ -1,0 +1,42 @@
+namespace bloody_restish
+
+priv fn projected(source: str, filter: str) -> str fails { Problem, std.json.Bad } {
+    let value = std.json.Value.parse(source)?
+    project(value, filter)?.encode()
+}
+
+test "array selectors and simple jq pipelines preserve array shape" {
+    let source = r#"{"items":[{"name":"Tea","id":1},{"name":"Coffee","id":2}]}"#
+    for filter in ["items[].name", "body.items[].name", ".body.items | map(.name)", ".body.items[] | .name"] {
+        assert projected(source, filter)? == r#"["Tea","Coffee"]"#
+    }
+    for filter in ["body.items[].{id,name}", ".body.items[] | {id, name}", ".body.items | map({id, name})"] {
+        assert projected(source, filter)? == r#"[{"id":1,"name":"Tea"},{"id":2,"name":"Coffee"}]"#
+    }
+    assert projected(source, ".body.items | .[1] | .name")? == r#""Coffee""#
+    assert projected("[[1],[2]]", "body[][0]")? == "[1,2]"
+    assert projected("[[1],[2]]", "body[][]")? == "[[1],[2]]"
+    assert projected("[]", "body[].name")? == "[]"
+}
+
+test "object projections keep key order and support aliases" {
+    let source = r#"{"basics":{"name":"Tea","profiles":["a","b"],"label":true,"other":2},"n":null}"#
+    assert projected(source, "body.basics.{name, label, profiles}")? == r#"{"name":"Tea","label":true,"profiles":["a","b"]}"#
+    assert projected(source, "body.{n, foo: basics.profiles[1]}")? == r#"{"n":null,"foo":"b"}"#
+    assert projected(source, ".body | {title: .basics.name}")? == r#"{"title":"Tea"}"#
+}
+
+test "invalid array or object projections fail predictably" {
+    for filter in ["body[]", "body..items", "items[]name", "items[].", "items[].missing", "body.{}", "items[].{name,}",
+                   "items[].{name,name}", "items[].{a:}", "items[].{name", "items | map()", "items | sort",
+                   "items[][][][][][][][][][][][][]"] {
+        let source = std.json.Value.parse(r#"{"items":[{"name":"Tea"}]}"#)?
+        assert (try project(source, filter)).is_err()
+    }
+}
+
+test "render filters arrays before line formatting" {
+    let source = r#"{"items":[{"name":"Tea"},{"name":"Coffee"}]}"#
+    let resp = http.ClientResponse { status: 200, body: std.bytes.of_str(source) }
+    assert select_value(resp, "body.items[].name")?.encode() == r#"["Tea","Coffee"]"#
+}

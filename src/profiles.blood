@@ -1,0 +1,80 @@
+namespace bloody_restish
+
+// Only an environment variable's name is persisted. Keep all profiles for one
+// API in a single file so removing the connection can unlink its profiles too.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ApiProfile { base: str, token_env: str = "" }
+
+priv fn profiles_path(name: str) -> str needs { std.sys.Env } fails { Problem } {
+    if !valid_name(name) { fail Problem { message: "Invalid API name" } }
+    std.path.join(directory()?, "profiles/$name.json")
+}
+
+priv fn read_profiles(path: str) -> Map<str, ApiProfile> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return Map.new() }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536)?
+    std.json.decode_bytes<Map<str, ApiProfile>>(bytes) catch {
+        std.json.Bad { .. } => fail Problem { message: "Invalid profile settings" }
+    }
+}
+
+fn clear_profiles(name: str) needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = profiles_path(name)?
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
+priv fn check_profile(base: str, env: str) fails { Problem } {
+    if env.is_empty() { return }
+    if !base.starts_with("https://") { fail Problem { message: "Bearer tokens require HTTPS" } }
+    let bad = Problem { message: "Use an environment variable name like API_TOKEN" }
+    if env.len() > 128 || std.text.is_ascii_digit(env.byte(0)) { fail bad }
+    for i in 0..env.len() {
+        let c = env.byte(i)
+        if c != '_' && !std.text.is_ascii_alnum(c) { fail bad }
+    }
+}
+
+fn save_profile(opts: Options) -> u8
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let w = opts.words
+    if w.len() != 5 || !valid_name(w[3]) || !opts.headers.is_empty() || !opts.query.is_empty() || opts.data.is_some() {
+        fail Problem { message: "Use api profile NAME PROFILE BASE_URL [--token-env ENVNAME]" }
+    }
+    let _ = load_api(w[2])?
+    let base = base_url(w[4])?
+    check_profile(base, opts.token_env)?
+    let path = profiles_path(w[2])?
+    let profiles = read_profiles(path)?
+    profiles.insert(w[3].clone(), ApiProfile { base: move base, token_env: opts.token_env.clone() })
+    let encoded = std.json.encode(profiles)
+    if encoded.len() > 65_536 { fail Problem { message: "Profile settings exceed 64 KiB" } }
+    std.sys.Fs.make_dir_all(std.path.join(directory()?, "profiles"))?
+    std.sys.Fs.write_atomic(path, encoded)?
+    0
+}
+
+fn profile_base(api: str, fallback: str, mut opts: Options) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if opts.profile.is_empty() { return fallback.clone() }
+    if !valid_name(opts.profile) { fail Problem { message: "Invalid profile name" } }
+    let profiles = read_profiles(profiles_path(api)?)?
+    let .Some(profile) = profiles.lookup(opts.profile) else { fail Problem { message: "Unknown API profile" } }
+    let base = base_url(profile.base)?
+    let env = profile.token_env
+    check_profile(base, env)?
+    for header in opts.headers {
+        if (try header.split_once(":")) is .Ok(pair) && std.text.eq_ignore_ascii_case(pair.before.trim(), "Authorization") {
+            if !env.is_empty() { fail Problem { message: "Choose either a profile token or an Authorization header" } }
+            if !base.starts_with("https://") { fail Problem { message: "Authorization requires HTTPS" } }
+        }
+    }
+    if !env.is_empty() {
+        let .Some(token) = std.sys.Env.var_non_empty(env) else { fail Problem { message: "Set $env to use this profile" } }
+        for i in 0..token.len() {
+            if token.byte(i) <= 32 || token.byte(i) >= 127 { fail Problem { message: "Invalid token in $env" } }
+        }
+        opts.headers.push("Authorization: Bearer $token")
+    }
+    base
+}

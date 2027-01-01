@@ -1,0 +1,80 @@
+namespace bloody_restish
+
+// Only static words are embedded. Completing a command never loads credentials or calls an API.
+priv fn completion_script(name: str) -> str fails { Problem } {
+    let commands = "api bulk cache csv diff doctor links mcp plugin shell help version get head post put patch delete options query"
+    let children: Vec<(str, str)> = [
+        ("api", "connect list inspect sync remove profile"),
+        ("bulk", "init list status diff pull reset push"),
+        ("cache", "clear list info"),
+        ("mcp", "serve"),
+        ("plugin", "list"),
+        ("shell", "completion"),
+    ]
+    let formats = "raw json yaml table csv lines ndjson"
+    let flags = "-h --help --help-all --version -i --include -S --rsh-silent -v --rsh-verbose --rsh-status --rsh-headers --rsh-ignore-status-code --rsh-no-paginate --rsh-collect --cache --rsh-no-cache --remote --force"
+    let options = "-H --header --rsh-header -c --rsh-content-type -q --query --rsh-query -f --filter --rsh-filter -o --output --rsh-output-format -t --timeout --rsh-timeout -d --data -p --rsh-profile --token-env --oauth-token-url --oauth-client-id-env --oauth-client-secret-env --oauth-scope --expect --rsh-ca-cert --rsh-columns --rsh-max-pages --rsh-max-items --rsh-retry --rsh-filter-lang --url-template -m --match --spec --ignore"
+
+    if name == "fish" {
+        let out = "complete -c bloody-restish -f\ncomplete -c bloody-restish -n 'test (count (commandline -opc)) -eq 1' -a '$commands'\n"
+        for pair in children {
+            out.push("complete -c bloody-restish -n 'test (count (commandline -opc)) -eq 2; and test (commandline -opc)[2] = ${pair.0}' -a '${pair.1}'\n")
+        }
+        out.push("complete -c bloody-restish -n 'test (count (commandline -opc)) -eq 3; and test (commandline -opc)[2] = shell; and test (commandline -opc)[3] = completion' -a 'bash zsh fish'\n")
+        out.push("complete -c bloody-restish -n 'contains -- csv (commandline -opc)' -l encode -l decode\n")
+        for group in [flags.clone(), options.clone()] {
+            for word in group.split_whitespace() {
+                let flag = if word.starts_with("--") { "-l ${word[2..word.len()]}" } else { "-s ${word[1..word.len()]}" }
+                out.push("complete -c bloody-restish $flag")
+                if group == options { out.push(" -r") }
+                if word is "-o" | "--output" | "--rsh-output-format" { out.push(" -a '$formats'") }
+                if word == "--rsh-filter-lang" { out.push(" -a 'shorthand jq'") }
+                if word is "--rsh-ca-cert" | "--spec" { out.push(" -F") }
+                out.push("\n")
+            }
+        }
+        return out
+    }
+
+    let out = match name {
+        "bash" => """
+        _bloody_restish() {
+            local index=$$COMP_CWORD current=$${COMP_WORDS[COMP_CWORD]} previous=$${COMP_WORDS[COMP_CWORD-1]} choices
+        """,
+        "zsh" => """
+        #compdef bloody-restish
+        _bloody_restish() {
+            local index=$$((CURRENT - 1)) current=$$words[CURRENT] previous=$$words[CURRENT-1] choices
+        """,
+        _ => fail Problem { message: "Choose bash, zsh or fish" },
+    }
+    out.push("\n    case \"$$index:$$previous\" in\n        1:*) choices='$commands' ;;\n")
+    for pair in children { out.push("        2:${pair.0}) choices='${pair.1}' ;;\n") }
+    out.push("""
+            3:completion) choices='bash zsh fish' ;;
+            *:-o|*:--output|*:--rsh-output-format) choices='$formats' ;;
+            *:--rsh-filter-lang) choices='shorthand jq' ;;
+        esac
+        if [[ $$index == 2 && $$previous == csv ]]; then
+            choices='--encode --decode --help'
+        elif [[ $$current == -* ]]; then
+            choices='$flags $options'
+        fi
+    """)
+    if name == "bash" {
+        out.push("\n    COMPREPLY=( $$(compgen -W \"$$choices\" -- \"$$current\") )\n}\ncomplete -o default -F _bloody_restish bloody-restish\n")
+    } else {
+        out.push("\n    if [[ -n $$choices ]]; then compadd -- $${=choices}; else _files; fi\n}\n")
+        out.push("if [[ $$funcstack[1] == _bloody-restish ]]; then _bloody_restish; else compdef _bloody_restish bloody-restish; fi\n")
+    }
+    out
+}
+
+fn shell(opts: Options) -> u8 needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let usage = "Use shell completion bash|zsh|fish"
+    if opts.help { std.sys.Stdio.write_out("$usage\n")?; return 0 }
+    if opts.words.len() != 3 || opts.words[1] != "completion" { fail Problem { message: usage } }
+    let script = completion_script(opts.words[2])?
+    std.sys.Stdio.write_out(script)?
+    0
+}

@@ -1,0 +1,99 @@
+namespace bloody_restish
+
+pub struct Operation { pub method: str, pub path: str }
+
+// Keep acronyms together, e.g. getHTTPStatus becomes get-http-status.
+priv fn command_name(id: str) -> str {
+    let name = ""
+    let separator = false
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) {
+            separator = true
+            continue
+        }
+        if i > 0 && std.text.is_ascii_upper(c) {
+            let prev = id.byte(i - 1)
+            let next_lower = i + 1 < id.len() && std.text.is_ascii_lower(id.byte(i + 1))
+            separator = !std.text.is_ascii_upper(prev) || next_lower
+        }
+        if separator && !name.is_empty() { name.push("-") }
+        std.text.push_ascii(mut name, std.text.Ascii(std.text.ascii_lower(c)))
+        separator = false
+    }
+    name
+}
+
+priv fn safe_path(path: str) -> bool {
+    if !path.starts_with("/") || path.starts_with("//") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b <= 32 || b >= 127 || b == '?' || b == '#' || b == '\\' { return false }
+    }
+    // URL parsers normalise both literal and escaped dot segments.
+    for segment in path.split("/") {
+        let decoded = ""
+        std.url.decode_segment(segment, mut decoded) catch { std.Malformed { .. } => return false }
+        if decoded == "." || decoded == ".." { return false }
+    }
+    true
+}
+
+priv fn catalogue(spec: str) -> Map<str, Operation> fails { Problem } {
+    let doc = std.json.Doc.parse(spec) catch {
+        std.json.Bad { .. } => fail Problem { message: "Expected an OpenAPI JSON document" }
+    }
+    let root = doc.root()
+    let invalid = Problem { message: "Expected OpenAPI 3.x JSON with a paths object" }
+    let .Some(version) = root.get("openapi") else { fail invalid }
+    if !(version.as_str() ?? "").starts_with("3.") { fail invalid }
+    let .Some(paths) = root.get("paths") else { fail invalid }
+    if !paths.is_object() { fail invalid }
+    let commands: Map<str, Operation> = Map.new()
+    let entries = paths.fields()
+    while entries.next(paths) is .Some(entry) {
+        let path = entry.key_str()
+        if path.starts_with("x-") { continue }
+        if !safe_path(path) { fail Problem { message: "Invalid OpenAPI path" } }
+        let methods = entry.value.fields()
+        while methods.next(entry.value) is .Some(field) {
+            let verb = field.key_str()
+            if !(verb is "get" | "post" | "put" | "patch" | "delete" | "head" | "options") { continue }
+            let .Some(id) = field.value.get("operationId") else { continue }
+            let name = command_name(id.as_str() ?? "")
+            if name.is_empty() { continue }
+            if commands.contains(name) { fail Problem { message: "Ambiguous OpenAPI command '$name'" } }
+            commands.insert(move name, Operation { method: std.text.ascii_upper_str(verb), path: path.clone() })
+        }
+    }
+    if commands.is_empty() { fail Problem { message: "No supported operations with an operationId" } }
+    commands
+}
+
+pub fn operations(spec: str) -> str fails { Problem } {
+    let commands = catalogue(spec)?
+    let help = ""
+    commands.for_each { name, op => help.push("  $name  ${op.method} ${op.path}\n") }
+    help
+}
+
+pub fn resolve(spec: str, name: str, params: Vec<str>) -> Operation fails { Problem } {
+    let commands = catalogue(spec)?
+    let .Some(op) = commands.lookup(name) else { fail Problem { message: "Unknown API command '$name'" } }
+    let parts = op.path.split("{")
+    let path = parts[0].clone()
+    let invalid = Problem { message: "Invalid path template for '$name'" }
+    if path.contains("}") { fail invalid }
+    if parts.len() != params.len() + 1 {
+        fail Problem { message: "'$name' expects ${parts.len() - 1} path arguments for ${op.path}" }
+    }
+    for i in 0..params.len() {
+        let pair = parts[i + 1].split_once("}") catch { NotFound {} => fail invalid }
+        if pair.before.is_empty() || pair.after.contains("}") { fail invalid }
+        if params[i].is_empty() { fail Problem { message: "Empty path argument '${pair.before}'" } }
+        std.url.encode_component(mut path, params[i])
+        path.push(pair.after)
+    }
+    if !safe_path(path) { fail invalid }
+    Operation { method: op.method.clone(), path: move path }
+}

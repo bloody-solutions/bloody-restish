@@ -1,0 +1,69 @@
+namespace bloody_restish
+
+// JSON object keys are always strings, including unquoted YAML response codes.
+priv fn yaml_scalar(doc: yaml.Doc, id: yaml.NodeId, mut out: std.bytes.Bytes) fails { Problem } {
+    if doc.is_null(id) { out.push_str("null"); return }
+    if doc.as_bool(id) is .Some(b) { out.push_str(std.json.encode(b)); return }
+    if doc.as_i64(id) is .Some(i) { out.push_i64(i); return }
+    if doc.as_u64(id) is .Some(u) { out.push_u64(u); return }
+    let text = doc.as_str(id) ?? ""
+    if doc.as_f64(id) is .Some(f) {
+        // Retain the original precision whenever the number is already valid JSON.
+        if (try std.json.Doc.parse(text)).is_ok() { out.push_str(text); return }
+        if !f.is_finite() { fail Problem { message: "Non-finite numbers are unsupported in OpenAPI" } }
+        out.push_str(std.json.encode(f))
+        return
+    }
+    std.json.push_str(mut out, text)
+}
+
+priv fn yaml_node(doc: yaml.Doc, node: yaml.NodeId, mut out: std.bytes.Bytes, mut aliases: u64, depth: u64)
+    fails { Problem } {
+    let bad = Problem { message: "Invalid or excessively nested YAML" }
+    if depth > 96 { fail bad }
+    let .Some(id) = doc.resolve_with_budget(node, mut aliases) else { fail bad }
+    let kind = doc.kind(id)
+    if kind == .Scalar {
+        yaml_scalar(doc, id, mut out)?
+    } else {
+        let map = kind == .Map
+        if !map && kind != .Seq { fail bad }
+        out.push_str(if map { "{" } else { "[" })
+        let keys: Set<str> = Set.new()
+        let child = doc.first_child(id)
+        while child is .Some(item) {
+            let value = item
+            if map {
+                let .Some(key) = doc.as_str(item) else { fail Problem { message: "Expected a scalar YAML key" } }
+                std.json.push_str(mut out, key)
+                if !keys.insert(move key) { fail Problem { message: "Duplicate YAML key" } }
+                out.push_byte(':')
+                let .Some(next) = doc.next_child(id, item) else { fail bad }
+                value = next
+            }
+            yaml_node(doc, value, mut out, mut aliases, depth + 1)?
+            child = doc.next_child(id, value)
+            if child.is_some() { out.push_byte(',') }
+        }
+        out.push_str(if map { "}" } else { "]" })
+    }
+    if out.len() > 16 * 1024 * 1024 { fail Problem { message: "Expanded YAML exceeds 16 MiB" } }
+}
+
+fn spec_json(text: str) -> str fails { Problem } {
+    let invalid = Problem { message: "Expected an OpenAPI object in JSON or YAML" }
+    if (try std.json.Doc.parse(text)) is .Ok(json) {
+        if !json.root().is_object() { fail invalid }
+        return text.trim()
+    }
+    let opts = yaml.Options { max_depth: 96, max_input_bytes: 16 * 1024 * 1024, validate_aliases: true }
+    let doc = yaml.Doc.parse(text, opts) catch {
+        yaml.Error { line, col, .. } => fail Problem { message: "Invalid JSON or YAML at line $line, column $col" }
+    }
+    let .Some(root) = doc.root_id() else { fail invalid }
+    if doc.kind(root) != .Map { fail invalid }
+    let out = std.bytes.Bytes.new()
+    let aliases: u64 = 1024
+    yaml_node(doc, root, mut out, mut aliases, 0)?
+    out.to_str() catch { std.Malformed { .. } => fail invalid }
+}

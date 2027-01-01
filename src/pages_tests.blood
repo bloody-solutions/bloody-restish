@@ -1,0 +1,97 @@
+namespace bloody_restish
+
+priv fn page_fixture(body: str, link: str) -> http.ClientResponse fails { http.InvalidHeader } {
+    let resp = http.ClientResponse { status: 200, body: std.bytes.of_str(body) }
+    if !link.is_empty() { resp.headers.append("Link", link)? }
+    resp
+}
+
+test "Link parsing respects quotes, parameters, commas, multiple headers and relation lists" {
+    let h = http.ClientHeaders.new()
+    h.append("Link", r#"</skip>; title="foo, \"bar\"; rel=next"; rel=prev"#)?
+    h.append("link", r#"</old>; rel=next; anchor="/other", </a,b;c>; Rel = "prev NEXT""#)?
+    assert next_link(h) == .Some("/a,b;c")
+    h.set("link", "</not>; rel=next-page, </prev>; rel=previous")?
+    assert next_link(h).is_none()
+}
+
+test "pagination resolves each Link against its own page and preserves headers" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = http.ClientRequest.get("https://example.test/items?sort=x").with_header("X-Key", "ok")?
+        let first = page_fixture("[1]", "<?page=2>; rel=next")?
+        let h = http.ClientHeaders.new()
+        h.append("Link", "<https://EXAMPLE.test:443/final>; rel=\"next\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target { target: "/items?page=2" },
+            200, move h, std.bytes.of_str("[2.00]")))
+        http.ClientStubCtrl.on_get("/final", 200, "[3,4]")
+        let all = pages(req, Options { max_pages: 0 }, move first)?
+        assert all.text()? == "[1,2.00,3,4]"
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 2 && calls[0].url == "https://example.test/items?page=2"
+        assert calls[1].headers.get("x-key") == .Some("ok")
+    }
+}
+
+test "pagination never forwards credentials across origins or follows a cycle" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = http.ClientRequest.get("https://local.test/a").with_bearer("secret")?
+        for target in ["//else.test/x", "http://local.test/x", "https://local.test:81/x",
+                       "https://secret@local.test/x", "/a", "/b/../a"] {
+            let first = page_fixture("[1]", "<$target>; rel=next")?
+            assert pages(req, Options {}, move first)?.text()? == "[1]"
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        let warnings = std.sys.Stdio.Capture.stderr_text()?
+        assert warnings.contains("cross-origin") && warnings.contains("cycle") && !warnings.contains("secret")
+    }
+}
+
+test "pagination limits count the first page and stop before additional requests" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = http.ClientRequest.get("http://x/a")
+        let page = page_fixture("[1,2]", "</b>; rel=next")?
+        assert pages(req, Options { no_paginate: true }, page.clone())?.text()? == "[1,2]"
+        assert pages(req, Options { max_pages: 1 }, page.clone())?.text()? == "[1,2]"
+        assert pages(req, Options { max_items: 1 }, page.clone())?.text()? == "[1]"
+        assert pages(http.ClientRequest.post("http://x/a"), Options {}, page.clone())?.text()? == "[1,2]"
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_get("/b", 200, "[3,4]")
+        assert pages(req, Options { max_items: 3 }, move page)?.text()? == "[1,2,3]"
+    }
+}
+
+test "a failed later page replaces partial results" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = http.ClientRequest.get("http://x/a")
+        http.ClientStubCtrl.on_get("/b", 503, "busy")
+        let resp = pages(req, Options {}, page_fixture("[1]", "</b>; rel=next")?)?
+        assert resp.status == 503 && resp.text()? == "busy"
+    }
+}
+
+test "finite NDJSON handles empty lines, CRLF, exact numbers and item caps" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = http.ClientRequest.get("http://x/logs")
+        let text = "{\"id\":1}\r\n\n  9007199254740993 \ntrue"
+        let stream = page_fixture(text, "")?
+        stream.headers.set("Content-Type", "Application/X-NDJSON; charset=UTF-8")?
+        let json = "[{\"id\":1},9007199254740993,true]"
+        assert pages(req, Options { output: "raw" }, stream.clone())?.text()? == text
+        assert pages(req, Options { collect: true }, stream.clone())?.text()? == json
+        assert pages(req, Options { max_items: 1 }, stream.clone())?.text()? == "[{\"id\":1}]"
+        let all = pages(req, Options { output: "ndjson" }, move stream)?
+        render(all, "", "ndjson", false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"id\":1}\n9007199254740993\ntrue\n"
+    }
+}
+
+test "invalid NDJSON fails rather than silently dropping a record" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        for text in ["1\nnope\n", "[] {}"] {
+            let stream = page_fixture(text, "")?
+            stream.headers.set("Content-Type", "application/jsonl")?
+            let req = http.ClientRequest.get("http://x/logs")
+            assert (try pages(req, Options { collect: true }, move stream)).is_err()
+        }
+    }
+}

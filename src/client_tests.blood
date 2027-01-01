@@ -1,0 +1,62 @@
+namespace bloody_restish
+
+test "a piped request becomes a POST and renders only the selected fields" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/orders", 201, r#"{"data":[{"id":2,"price":12,"private":"hidden"}]}"#)
+        std.sys.Stdio.Capture.feed_text(r#"{"sku":2}"#)
+        let opts = parse(["example.test/orders", "-f", "body.data[].{id,price}", "-o", "csv", "--expect", "status=201"])?
+        assert execute(opts)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "id,price\n2,12\n"
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 1 && calls[0].method is .Post
+        assert calls[0].body is .Json { data } && data == r#"{"sku":2}"#
+    }
+}
+
+test "a named API imports YAML, selects a profile and checks the response" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        std.sys.Fs.write_atomic("/example.yaml", """
+        openapi: 3.1.0
+        paths:
+          /books/{id}:
+            get:
+              operationId: getBook
+        """)?
+        assert execute(parse(["api", "connect", "books", "example.test", "--spec", "/example.yaml"])?)? == 0
+        assert execute(parse(["api", "profile", "books", "dev", "https://dev.test/v1"])?)? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://dev.test/v1/books/a%2Fb" }, 200, r#"{"title":"Tea"}"#)
+        let opts = parse(["books", "get-book", "a/b", "-p", "dev", "--expect", r#"body.title="Tea""#, "-f", "body.title"])?
+        assert execute(opts)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Tea\n"
+        assert execute(parse(["api", "remove", "books"])?)? == 0
+        assert !std.sys.Fs.exists(profiles_path("books")?)?
+        assert !std.sys.Fs.exists(file_for("books")?)?
+    }
+}
+
+test "retry transient reads but never replay a POST" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/items", 503, "busy")
+        http.ClientStubCtrl.on_post("/items", 503, "busy")
+        assert execute(parse(["get", "example.test/items", "--rsh-retry", "2"])?)? == 5
+        assert http.ClientStubCtrl.request_count() == 3
+        assert execute(parse(["post", "example.test/items", "--rsh-retry", "2", "id:1"])?)? == 5
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "links resolves relative paths without contacting them" {
+    let h = http.ClientHeaders.new()
+    h.append("Link", "</next?p=1>; rel=\"next\", <https://other.example/>; rel=about")?
+    assert link_targets("https://example.test/items", h)? ==
+        r#"[{"rel":"next","href":"https://example.test/next?p=1"},{"rel":"about","href":"https://other.example/"}]"#
+}
+
+test "YAML preserves a nested JSON document" {
+    let text = r#"{"items":[{"name":"Tea","n":2}],"active":true}"#
+    let formatted = format_value(std.json.Value.parse(text)?, "yaml", false)?
+    assert !formatted.is_empty()
+    assert compare_json(text, spec_json(formatted)?, [])?.is_empty()
+}

@@ -1,0 +1,70 @@
+namespace bloody_restish
+
+priv fn mcp_example() -> Connection {
+    let spec = r#"{"openapi":"3.1.0","paths":{
+        "/pets/{id}":{
+            "parameters":[{"in":"path","name":"id","schema":{"type":"string"}}],
+            "get":{"operationId":"getPet","parameters":[{"in":"query","name":"age","schema":{"type":"integer"}}]},
+            "delete":{"operationId":"deletePet"}
+        },
+        "/internal":{"get":{"operationId":"hidden","x-mcp-ignore":true}},
+        "/status":{"head":{"operationId":"checkStatus"}}
+    }}"#
+    Connection { base: "https://example.test/api", spec: move spec }
+}
+
+priv fn mcp_handshake() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#)
+    std.sys.Stdio.Capture.feed_text("\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+}
+
+test "MCP lists read tools, resolves path and query arguments, and preserves call IDs" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://example.test/api/pets/a%20b?age=8" }, 200, "Fluffy")
+        mcp_handshake()
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":"pet","method":"tools/call","params":{"name":"getPet","arguments":{"age":8,"id":"a b"}}}"#)
+        serve_mcp(mcp_example(), 1000)?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 3
+        assert lines[0].contains("2025-11-25")
+        assert lines[1].contains("getPet") && lines[1].contains("checkStatus")
+        assert !lines[1].contains("hidden") && !lines[1].contains("deletePet")
+        assert lines[1].contains("readOnlyHint")
+        assert lines[2].contains("Fluffy") && lines[2].contains("\"id\":\"pet\"")
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "MCP rejects hidden or write tools, unknown arguments and invalid paths before HTTP" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        mcp_handshake()
+        for params in [
+            r#"{"name":"hidden"}"#,
+            r#"{"name":"deletePet","arguments":{"id":"a"}}"#,
+            r#"{"name":"getPet","arguments":{"id":"x","url":"https://other"}}"#,
+            r#"{"name":"getPet","arguments":{"id":".."} }"#,
+            r#"{"name":"getPet","arguments":{"id":"abc","age":true}}"#,
+            r#"{"name":"getPet"}"#,
+        ] {
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$params}\n")
+        }
+        serve_mcp(mcp_example(), 1000)?
+        assert http.ClientStubCtrl.request_count() == 0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 7
+        for i in 1..lines.len() { assert lines[i].contains("\"error\"") || lines[i].contains("\"isError\":true") }
+    }
+}
+
+test "MCP keeps HTTP error bodies out of diagnostics" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        http.ClientStubCtrl.on_get("/api/pets/23", 404, "private")
+        mcp_handshake()
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"getPet","arguments":{"id":"23"}}}"#)
+        serve_mcp(mcp_example(), 1000)?
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("HTTP 404") && !text.contains("private")
+    }
+}

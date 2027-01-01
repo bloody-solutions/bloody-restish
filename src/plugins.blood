@@ -1,0 +1,16 @@
+namespace bloody_restish
+
+fn plugins(opts: Options) -> u8 needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let words = opts.words
+    if words.len() == 1 || (words.len() == 2 && words[1] == "list") || opts.help {
+        std.sys.Stdio.write_out("""
+        bulk      built-in    Check out, compare and synchronise resources
+        csv       built-in    CSV formatter and reader
+        mcp       built-in    Expose a connected API as read-only MCP tools
+        pkcs11    separate    Build the CBOR TLS signer with make signer
+        """)?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    fail Problem { message: "Use plugin list or run a built-in by name" }
+}

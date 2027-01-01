@@ -1,0 +1,38 @@
+namespace bloody_restish
+
+test "YAML OpenAPI converts numeric response keys, paths and typed parameters" {
+    let source = """
+    openapi: 3.1.0
+    info: {title: 'Pet shop', version: '1.0'}
+    paths:
+      /pets/{id}:
+        get:
+          operationId: getPet
+          parameters:
+            - name: id
+              in: path
+              required: true
+              schema: {type: integer, minimum: 1}
+          responses:
+            200: {description: OK}
+    """
+    let spec = spec_json(source)?
+    let op = resolve(spec, "get-pet", ["8"])?
+    assert op.method == "GET" && op.path == "/pets/8"
+    assert spec.contains(r#""200":{"description":"OK"}"#)
+    assert spec.contains(r#""required":true"#)
+    assert spec.contains(r#""minimum":1"#)
+    assert spec.contains(r#""version":"1.0""#)
+}
+
+test "YAML aliases, escape sequences and decimal precision survive import" {
+    let json = spec_json("a: &a [null, 1.234567890123456789, 'true', 'a\"b']\nb: *a\n")?
+    assert json == r#"{"a":[null,1.234567890123456789,"true","a\"b"],"b":[null,1.234567890123456789,"true","a\"b"]}"#
+    assert spec_json("  {\"long\":1234567890123456789012345}  ")? == "{\"long\":1234567890123456789012345}"
+}
+
+test "invalid YAML, duplicate keys, recursive aliases and multiple documents fail" {
+    for source in ["", "[]", "paths: [", "a: 1\na: 2", "200: ok\n'200': error", "a: &a [*a]", "a: .inf", "a: 1\n---\nb: 2"] {
+        assert (try spec_json(source)).is_err()
+    }
+}

@@ -1,0 +1,65 @@
+namespace bloody_restish
+
+@derive(std.Json)
+priv struct OAuthToken { access_token: str, token_type: str }
+
+// RFC 6750 section 2.1. Padding is only valid at the end of the token.
+priv fn bearer_token(token: str) -> bool {
+    if token.is_empty() || token.byte(0) == '=' { return false }
+    let padding = false
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if c == '=' { padding = true; continue }
+        if padding || !(std.text.is_ascii_alnum(c) || c is '-' | '.' | '_' | '~' | '+' | '/') { return false }
+    }
+    true
+}
+
+priv fn oauth_field(endpoint: str, name: str) -> str needs { std.sys.Env } fails { Problem } {
+    check_profile(endpoint, name)?
+    let .Some(value) = std.sys.Env.var_non_empty(name) else {
+        fail Problem { message: "Missing OAuth client credentials in the environment" }
+    }
+    if value.contains("\r") || value.contains("\n") { fail Problem { message: "Invalid OAuth credentials" } }
+    let encoded = ""
+    std.url.encode_form(mut encoded, value)
+    encoded
+}
+
+fn oauth(target: str, mut opts: Options) needs { std.sys.Env, http.Client, std.sys.Stdio } fails { Problem } {
+    if opts.oauth_url.is_empty() && opts.oauth_id.is_empty() && opts.oauth_secret.is_empty() && opts.oauth_scope.is_empty() {
+        return
+    }
+    if opts.oauth_url.is_empty() || opts.oauth_id.is_empty() || opts.oauth_secret.is_empty() {
+        fail Problem { message: "Supply --oauth-token-url, --oauth-client-id-env and --oauth-client-secret-env together" }
+    }
+    let endpoint = url_for(opts.oauth_url)?
+    let resource = request(.Get, target, opts, .Empty)?
+    if !opts.oauth_url.contains("://") || !endpoint.starts_with("https://") || !resource.url.starts_with("https://") {
+        fail Problem { message: "OAuth requires HTTPS for both the token endpoint and the API" }
+    }
+    if resource.headers.contains("Authorization") {
+        fail Problem { message: "Cannot combine OAuth and an existing Authorization header" }
+    }
+
+    // RFC 6749 sections 2.3.1 and 4.4.2. Encode each component before joining.
+    let id = oauth_field(endpoint, opts.oauth_id)?
+    let secret = oauth_field(endpoint, opts.oauth_secret)?
+    let basic = std.enc.base64_str("$id:$secret", .Standard)
+    let form = "grant_type=client_credentials"
+    if !opts.oauth_scope.is_empty() {
+        form.push("&scope=")
+        std.url.encode_form(mut form, opts.oauth_scope)
+    }
+    // The token request has no API headers, query options, cache or diagnostics.
+    let settings = Options { timeout_ms: opts.timeout_ms, headers: [
+        "Authorization: Basic $basic", "Content-Type: application/x-www-form-urlencoded", "Accept: application/json"
+    ] }
+    let req = request(.Post, endpoint, settings, .Text { data: move form })?.with_max_response_bytes(65_536)
+    let resp = send(req, false) catch { Problem { .. } => fail Problem { message: "OAuth token request failed" } }
+    if resp.status != 200 { fail Problem { message: "OAuth token request returned HTTP ${resp.status}" } }
+    let invalid = Problem { message: "Invalid OAuth bearer token response" }
+    let token = resp.json<OAuthToken>() catch { _ => fail invalid }
+    if !std.text.eq_ignore_ascii_case(token.token_type, "Bearer") || !bearer_token(token.access_token) { fail invalid }
+    opts.headers.push("Authorization: Bearer ${token.access_token}")
+}

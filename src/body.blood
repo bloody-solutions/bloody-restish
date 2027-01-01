@@ -1,0 +1,193 @@
+namespace bloody_restish
+
+// Keep the request small and bound the work of looking up object fields.
+priv const BODY_DEPTH: u64 = 32
+priv const BODY_LIMIT: u64 = 262144
+
+priv struct BodyParser {
+    text: str,
+    at: u64 = 0,
+    fields: u64 = 0,
+}
+
+priv enum BodyKey {
+    Name(str),
+    Index(Option<u64>),
+}
+
+priv fn BodyParser.problem(p: BodyParser, why: str) -> Problem {
+    Problem { message: "$why at shorthand byte ${p.at + 1}" }
+}
+
+priv fn BodyParser.skip_space(mut p: BodyParser) {
+    p.at = std.json.skip_ws(p.text, p.at)
+}
+
+priv fn BodyParser.take(mut p: BodyParser, ch: u8) -> bool {
+    if p.at == p.text.len() || p.text.byte(p.at) != ch { return false }
+    p.at += 1
+    true
+}
+
+priv fn BodyParser.quoted(mut p: BodyParser) -> str fails { Problem } {
+    std.Json.from_json<str>(p.text, mut p.at) catch {
+        std.json.Bad { .. } => fail p.problem("invalid quoted string")
+    }
+}
+
+priv fn BodyParser.path(mut p: BodyParser, depth: u64) -> Vec<BodyKey> fails { Problem } {
+    let keys: Vec<BodyKey> = []
+    loop {
+        p.skip_space()
+        let start = p.at
+        let key = if start < p.text.len() && p.text.byte(start) == '"' {
+            p.quoted()?
+        } else {
+            while p.at < p.text.len() {
+                let ch = p.text.byte(p.at)
+                if std.json.is_ws(ch) || ch is '.' | '[' | ']' | '{' | '}' | ',' | ':' | '"' { break }
+                p.at += 1
+            }
+            if start == p.at { fail p.problem("expected a field name") }
+            p.text[start..p.at].clone()
+        }
+        keys.push(.Name(move key))
+        p.skip_space()
+        while p.take('[') {
+            if keys.len() + depth >= BODY_DEPTH { fail p.problem("path too deep") }
+            let first = p.at
+            while p.at < p.text.len() && std.text.is_ascii_digit(p.text.byte(p.at)) {
+                p.at += 1
+            }
+            let index: Option<u64> = if p.at == first {
+                .None
+            } else {
+                .Some(std.num.parse_u64(p.text[first..p.at]) ?? std.u64.MAX)
+            }
+            if !p.take(']') { fail p.problem("expected [] or a non-negative array index") }
+            keys.push(.Index(index))
+            p.skip_space()
+        }
+        if keys.len() + depth > BODY_DEPTH { fail p.problem("path too deep") }
+        if !p.take('.') { break }
+    }
+    move keys
+}
+
+priv fn body_object() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+// Build only the missing containers. An index may update an existing item or
+// append the next one, but can never cause a large sparse allocation.
+priv fn body_insert(mut node: std.json.Value, path: Vec<BodyKey>, pos: u64, move value: std.json.Value) fails { Problem } {
+    if pos == path.len() {
+        node = move value
+        return
+    }
+    let conflict = Problem { message: "Conflicting shorthand paths" }
+    let fresh: std.json.Value = if pos + 1 == path.len() {
+        .Null
+    } else if path[pos + 1] is .Index(_) {
+        .List { items: std.buf.new<std.json.Value>() }
+    } else {
+        body_object()
+    }
+    let old = std.mem.replace(mut node, .Null)
+    match path[pos] {
+        .Name(key) => {
+            let .Object { keys, values } = move old else { fail conflict }
+            let i: u64 = 0
+            while i < keys.len() && keys[i] != key { i += 1 }
+            if i == keys.len() {
+                keys.push(key.clone())
+                values.push(move fresh)
+            } else if pos + 1 == path.len() {
+                fail Problem { message: "Duplicate shorthand field" }
+            }
+            body_insert(mut values[i], path, pos + 1, move value)?
+            node = .Object { keys, values }
+        }
+        .Index(index) => {
+            let .List { items } = move old else { fail conflict }
+            let i = index ?? items.len()
+            if i > items.len() { fail Problem { message: "Array index would leave a gap" } }
+            if i == items.len() {
+                items.push(move fresh)
+            } else if pos + 1 == path.len() {
+                fail Problem { message: "Duplicate array index" }
+            }
+            body_insert(mut items[i], path, pos + 1, move value)?
+            node = .List { items }
+        }
+    }
+}
+
+priv fn BodyParser.value(mut p: BodyParser, depth: u64) -> std.json.Value fails { Problem } {
+    p.skip_space()
+    if depth > BODY_DEPTH { fail p.problem("value too deep") }
+    if p.take('{') {
+        let obj = body_object()
+        p.skip_space()
+        if !p.take('}') { p.members(mut obj, depth + 1)? }
+        return move obj
+    }
+    if p.take('[') {
+        let items = std.buf.new<std.json.Value>()
+        p.skip_space()
+        if !p.take(']') {
+            loop {
+                items.push(p.value(depth + 1)?)
+                p.skip_space()
+                if p.take(']') { break }
+                if !p.take(',') { fail p.problem("expected a comma or closing bracket") }
+            }
+        }
+        return .List { items }
+    }
+    if p.at < p.text.len() && p.text.byte(p.at) == '"' {
+        return .Str { value: p.quoted()? }
+    }
+    let start = p.at
+    while p.at < p.text.len() {
+        let ch = p.text.byte(p.at)
+        if ch is ',' | ']' | '}' { break }
+        if ch is '[' | '{' | '"' { fail p.problem("quote this value") }
+        p.at += 1
+    }
+    let raw = p.text[start..p.at].trim()
+    if raw.is_empty() { fail p.problem("expected a value") }
+    std.json.Value.parse(raw) ?? std.json.Value.Str { value: raw.clone() }
+}
+
+priv fn BodyParser.members(mut p: BodyParser, mut obj: std.json.Value, depth: u64) fails { Problem } {
+    loop {
+        p.fields += 1
+        if p.fields > 4096 { fail p.problem("too many fields") }
+        let path = p.path(depth)?
+        if !p.take(':') && (p.at == p.text.len() || p.text.byte(p.at) != '{') {
+            fail p.problem("expected ':' after field name")
+        }
+        let value = p.value(depth + path.len())?
+        body_insert(mut obj, path, 0, move value)?
+        p.skip_space()
+        if depth == 0 && p.at == p.text.len() { return }
+        if depth > 0 && p.take('}') { return }
+        if !p.take(',') { fail p.problem("expected a comma or end of object") }
+    }
+}
+
+/// Convert command-line fields to a JSON object. Quoted values always stay
+/// strings. Bare values such as @path are literal text, never file references.
+pub fn shorthand(fields: Vec<str>) -> str fails { Problem } {
+    let size: u64 = 0
+    for field in fields {
+        size += field.len()
+        if size > BODY_LIMIT { fail Problem { message: "Shorthand exceeds 256 KiB" } }
+        size += 1 // Comma before the next argument.
+    }
+    let p = BodyParser { text: std.text.join(fields, ",") }
+    let obj = body_object()
+    p.members(mut obj, 0)?
+    obj.encode()
+}

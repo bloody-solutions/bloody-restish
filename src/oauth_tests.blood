@@ -1,0 +1,77 @@
+namespace bloody_restish
+
+priv fn oauth_fixture() -> Options needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("APP_ID", "my id:1")
+    std.sys.Env.Test.set("APP_SECRET", "s+&=%")
+    Options { oauth_url: "https://auth.test/token", oauth_id: "APP_ID", oauth_secret: "APP_SECRET" }
+}
+
+test "OAuth form encodes Basic components separately and isolates API settings" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let opts = oauth_fixture()
+        opts.oauth_scope = "orders:read inventory+read"
+        opts.headers.push("X-Private: value")
+        opts.query.push("extra=yes")
+        opts.verbose = true
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"a.b_~+/-==","token_type":"bearer","expires_in":3600}"#)
+        oauth("https://api.test/orders", mut opts)?
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        let sent = requests[0]
+        assert sent.method is .Post && sent.url == "https://auth.test/token"
+        assert !sent.headers.contains("X-Private")
+        assert sent.headers.get("Authorization") == .Some("Basic bXkraWQlM0ExOnMlMkIlMjYlM0QlMjU=")
+        assert sent.headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+        assert sent.body is .Text { data } && data == "grant_type=client_credentials&scope=orders%3Aread+inventory%2Bread"
+        let api = request(.Get, "https://api.test/orders", opts, .Empty)?
+        assert api.headers.get("Authorization") == .Some("Bearer a.b_~+/-==")
+        assert api.headers.contains("X-Private") && api.url == "https://api.test/orders?extra=yes"
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "OAuth validates configuration and both HTTPS URLs before contacting the token endpoint" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let plain = Options {}
+        oauth("http://local.test", mut plain)?
+        let opts = oauth_fixture()
+        for bad in ["http://api.test", "https://user:pass@api.test", "https://api.test/#bad"] {
+            assert (try oauth(bad, mut opts)).is_err()
+            let other = oauth_fixture()
+            other.oauth_url = bad.clone()
+            assert (try oauth("https://api.test", mut other)).is_err()
+        }
+        let target = "https://api.test"
+        opts.headers.push("aUthorization: Bearer profile")
+        assert (try oauth(target, mut opts)).is_err()
+        opts.headers.clear()
+        opts.oauth_secret = "NO_SUCH_ENV"
+        assert (try oauth(target, mut opts)).is_err()
+        opts.oauth_secret = ""
+        assert (try oauth(target, mut opts)).is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "OAuth rejects malformed tokens and endpoint failures without disclosing response content" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let opts = oauth_fixture()
+        for body in [
+            r#"{"access_token":"secret\r\nX: y","token_type":"Bearer"}"#,
+            r#"{"access_token":"secret=tail","token_type":"Bearer"}"#,
+            r#"{"access_token":"secret","token_type":"Other"}"#,
+            r#"{"access_token":"secret"}"#,
+            "secret",
+        ] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/token", 200, body)
+            assert (try oauth("https://api.test", mut opts)) is .Err(Problem { message }) && !message.contains("secret")
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/token", 401, "secret")
+        assert (try oauth("https://api.test", mut opts)) is .Err(Problem { message }) && !message.contains("secret")
+        assert opts.headers.is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}

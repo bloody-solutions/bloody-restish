@@ -1,0 +1,48 @@
+namespace bloody_restish
+
+priv fn pet_spec() -> str {
+    r#"{"openapi":"3.1.0","paths":{
+        "/pets":{"post":{"operationId":"Create_Pet"},"get":{}},
+        "/pets/{id}/photos/{index}.jpg":{
+            "parameters":[],
+            "get":{"operationId":"getPetPhoto"},
+            "x-note":{"operationId":"ignoreThis"}
+        }
+    }}"#
+}
+
+test "lists only named HTTP operations in document order" {
+    assert operations(pet_spec())? == "  create-pet  POST /pets\n  get-pet-photo  GET /pets/{id}/photos/{index}.jpg\n"
+    assert command_name("listHTTP2Servers") == "list-http2-servers"
+    assert command_name("HTTPServer.list_all") == "http-server-list-all"
+}
+
+test "resolves positional values as individual URL components" {
+    let op = resolve(pet_spec(), "get-pet-photo", ["a/b é", "1?x#%"])?
+    assert op.method == "GET"
+    assert op.path == "/pets/a%2Fb%20%C3%A9/photos/1%3Fx%23%25.jpg"
+    assert resolve(pet_spec(), "create-pet", [])?.path == "/pets"
+}
+
+test "refuses missing, extra and unsafe parameters" {
+    assert (try resolve(pet_spec(), "get-pet-photo", ["1"])).is_err()
+    assert (try resolve(pet_spec(), "create-pet", ["1"])).is_err()
+    assert (try resolve(pet_spec(), "get-pet-photo", ["", "2"])).is_err()
+    assert (try resolve(pet_spec(), "get-pet-photo", ["..", "2"])).is_err()
+    assert (try resolve(pet_spec(), "missing", [])).is_err()
+}
+
+test "rejects ambiguous commands and invalid documents" {
+    let conflict = r#"{"openapi":"3.0.0","paths":{"/":{"get":{"operationId":"getInfo"},"patch":{"operationId":"get_info"}}}}"#
+    assert (try resolve(conflict, "get-info", [])).is_err()
+    assert (try operations("bad json")).is_err()
+    assert (try operations("{}")).is_err()
+    assert (try operations(r#"{"openapi":"3.0.0","paths":{}}"#)).is_err()
+}
+
+test "rejects paths that can change the origin or escape the base" {
+    for path in ["https://other", "//other", "/\\other", "/a/..", "/a/%2e.", "/foo?x", "/x#y", "/x\n"] {
+        let spec = "{\"openapi\":\"3.1.0\",\"paths\":{${std.json.encode(path)}:{\"get\":{\"operationId\":\"get\"}}}}"
+        assert (try resolve(spec, "get", [])).is_err()
+    }
+}

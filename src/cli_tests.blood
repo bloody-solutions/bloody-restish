@@ -1,0 +1,77 @@
+namespace bloody_restish
+
+test "parses long, short and inline flags in any order" {
+    let o = parse(["-i", "post", "example.org", "-H", "A: 1", "--rsh-header=B: 2", "--rsh-query=k=a=b",
+                   "-o", "json", "-f", "body", "--timeout=1500ms", "--", "-key:5"])?
+    assert o.words == ["post", "example.org", "-key:5"]
+    assert o.headers == ["A: 1", "B: 2"]
+    assert o.query == ["k=a=b"]
+    assert o.timeout_ms == 1500 && o.include && o.output == "json" && o.filter == "body"
+    assert verb("PoSt") == .Some(.Post)
+    assert verb("get-item").is_none()
+}
+
+test "rejects invalid timeouts and missing values" {
+    assert parse_timeout("1ms")? == 1
+    assert parse_timeout("30s")? == 30000
+    assert parse_timeout("60")? == 60000
+    for bad in ["0", "ms", "1.5", "-1s", "9999999999999999999999999999999", "3601s"] {
+        assert (try parse_timeout(bad)).is_err()
+    }
+    assert (try parse(["-q"])).is_err()
+    assert (try parse(["--wrong", "value"])).is_err()
+    assert (try parse(["-d", "1", "-d", "2"])).is_err()
+}
+
+test "rewrites a schemeless URL and encodes repeated query pairs" {
+    assert url_for("EXAMPLE.ORG/p?q=a")? == "https://example.org/p?q=a"
+    assert with_query("http://x/a?t=1", ["x=+%", "x=two words", "a=b=c"])? ==
+           "http://x/a?t=1&x=%2B%25&x=two%20words&a=b%3Dc"
+    for bad in ["file:///etc/hosts", "http://", "https://u:p@x/", "https://x/a#b", "http://a b"] {
+        assert (try url_for(bad)).is_err()
+    }
+    assert (try with_query("https://x", ["abc"])).is_err()
+    assert (try with_query("https://x", ["=bad"])).is_err()
+}
+
+test "checks request headers before sending" {
+    for h in ["Host: wrong", "Content-Length: 42", "Transfer-Encoding: chunked", "A: a\nB: b", "A: a\r", "No colon"] {
+        let o = Options { headers: [h.clone()] }
+        assert (try request(.Get, "example.org", o, .Empty)).is_err()
+    }
+    let req = request(.Put, "http://localhost:3000", Options { headers: ["X-Item: a", "X-Item: b"] }, .Empty)?
+    assert req.headers.get_all("x-item") == ["a", "b"]
+}
+
+test "keeps config names inside the config directory" {
+    for bad in ["", "/tmp/file", ".", "../x", "api", "diff", "-name", "a.b", "X", "get", "a/b"] {
+        assert !valid_name(bad)
+    }
+    assert valid_name("my-shop_2")
+    assert base_url("https://example.org/v1/")? == "https://example.org/v1"
+    assert (try base_url("https://example.org?token=example")).is_err()
+}
+
+test "HTTP status families and explicit override" {
+    assert status_code(204, false) == 0
+    assert status_code(302, false) == 3
+    assert status_code(404, false) == 4
+    assert status_code(503, false) == 5
+    assert status_code(503, true) == 0
+}
+
+test "checks typed JSON values and reports only failing paths" {
+    let resp = http.ClientResponse { status: 404, body: std.bytes.of_str(r#"{"code":4,"secret":"nope"}"#) }
+    provide { std.sys.Stdio.Capture } {
+        let good = parse(["--expect", "status=404", "--expect=body.code=4"])?
+        assert verify_response(resp, good.checks)?
+        let bad = parse(["--expect", r#"body.code="4""#, "--expect", r#"body.secret="no""#, "--expect", "body.absent=null"])?
+        assert !verify_response(resp, bad.checks)?
+        let msg = std.sys.Stdio.Capture.stderr_text()?
+        assert msg.contains("body.code") && msg.contains("body.secret") && msg.contains("body.absent")
+        assert !msg.contains("nope")
+    }
+    for bad in ["status=foo", "missing", "=1", "status=600", "body.name=Tea"] {
+        assert (try expectation(bad)).is_err()
+    }
+}
