@@ -1,0 +1,41 @@
+namespace bloody_restish
+
+priv fn jq_entry(key: std.json.Value, value: std.json.Value) -> std.json.Value {
+    let entry = std.json.object()
+    entry.push("key", key)
+    entry.push("value", value)
+    entry.finish()
+}
+
+priv fn jq_from_entries(items: buf<std.json.Value>) -> std.json.Value fails { Problem } {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..items.len() {
+        let key: std.json.Value = .Null
+        for field in ["key", "Key", "name", "Name"] {
+            if items[i].get_view(field) is .Some(k) { key = k.to_owned(); break }
+        }
+        let .Str { value: name } = key else { fail Problem { message: "Expected string keys for jq from_entries" } }
+        let value: std.json.Value = .Null
+        if items[i].get_view("value") is .Some(v) { value = v.to_owned() }
+        else if items[i].get_view("Value") is .Some(v) { value = v.to_owned() }
+        if positions.lookup(name) is .Some(index) { values[index] = move value }
+        else {
+            positions.insert(name.clone(), keys.len())
+            keys.push(name.clone())
+            values.push(move value)
+        }
+    }
+    .Object { keys, values }
+}
+
+priv fn jq_implode(items: buf<std.json.Value>) -> std.json.Value fails { Problem } {
+    let text = ""
+    for i in 0..items.len() {
+        let .Some(n) = items[i].as_f64() else { fail Problem { message: "Expected code points for jq implode" } }
+        if n < 0.0 || n >= 1_114_112.0 { text.push("�") }
+        else { std.text.push_scalar(mut text, std.f64.trunc(n).to_u32()) }
+    }
+    .Str { value: move text }
+}

@@ -1,0 +1,90 @@
+namespace bloody_restish
+
+priv fn jq_test_fn(raw: str, name: str, arg: str) -> str fails { Problem } {
+    let bad = Problem { message: "Invalid jq fixture" }
+    let input = std.json.Value.parse(raw) catch { _ => fail bad }
+    let args: Vec<std.json.Value> = []
+    if !arg.is_empty() { args.push(std.json.Value.parse(arg) catch { _ => fail bad }) }
+    jq_builtin(input, name, args)?.encode()
+}
+
+test "jq collection operations preserve nulls, order and nested types" {
+    let obj = r#"{"z":2,"b":1}"#
+    assert jq_test_fn(obj, "keys", "")? == r#"["b","z"]"#
+    assert jq_test_fn(obj, "keys_unsorted", "")? == r#"["z","b"]"#
+    assert jq_test_fn(obj, "values", "")? == obj
+    assert jq_test_fn(obj, "type", "")? == r#""object""#
+    assert jq_test_fn(obj, "add", "")? == "3"
+    assert jq_test_fn("[1,2,null]", "add", "")? == "3"
+    assert jq_test_fn("[]", "add", "")? == "null"
+    assert jq_test_fn(r#"["a",null,"b"]"#, "add", "")? == r#""ab""#
+    assert jq_test_fn("[[1],[2,3]]", "add", "")? == "[1,2,3]"
+    assert jq_test_fn(r#"[{"a":1},{"a":2}]"#, "add", "")? == r#"{"a":2}"#
+    assert jq_test_fn("[[1],[[2]]]", "flatten", "")? == "[1,2]"
+    assert jq_test_fn("[[1],[[2]]]", "flatten", "1")? == "[1,[2]]"
+    assert jq_test_fn("[1,2]", "keys", "")? == "[0,1]"
+    assert jq_test_fn("[1,2]", "reverse", "")? == "[2,1]"
+    assert jq_test_fn("[1,2]", "first", "")? == "1"
+    assert jq_test_fn("[]", "last", "")? == "null"
+    assert jq_test_fn("[2,1,1]", "unique", "")? == "[1,2]"
+    assert jq_test_fn("[{},2,[],true,false,null]", "sort", "")? == "[null,false,true,2,[],{}]"
+    assert jq_test_fn("[{},2,[]]", "min", "")? == "2"
+    assert jq_test_fn("[{},2,[]]", "max", "")? == "{}"
+    assert jq_test_fn("[]", "any", "")? == "false"
+    assert jq_test_fn("[0,1]", "all", "")? == "true"
+    assert jq_test_fn("null", "not", "")? == "true"
+}
+
+test "jq matching and text operations" {
+    assert jq_test_fn(r#"{"x":[1,"hello"]}"#, "contains", r#"{"x":["ell"]}"#)? == "true"
+    assert jq_test_fn("[1]", "contains", "[2]")? == "false"
+    assert jq_test_fn("[1]", "has", "1")? == "false"
+    assert jq_test_fn(r#"{"z":null}"#, "has", r#""z""#)? == "true"
+    assert jq_test_fn(r#""é🍵""#, "length", "")? == "2"
+    assert jq_test_fn(r#""é🍵""#, "utf8bytelength", "")? == "6"
+    assert jq_test_fn(r#""aBC""#, "ascii_upcase", "")? == r#""ABC""#
+    assert jq_test_fn(r#""aBC""#, "ascii_downcase", "")? == r#""abc""#
+    assert jq_test_fn(r#""abc""#, "startswith", r#""a""#)? == "true"
+    assert jq_test_fn(r#""abc""#, "endswith", r#""b""#)? == "false"
+    assert jq_test_fn(r#""abc""#, "split", r#""b""#)? == r#"["a","c"]"#
+    assert jq_test_fn(r#"["a",null,true,2]"#, "join", r#"",""#)? == r#""a,,true,2""#
+    assert jq_test_fn(r#""abc""#, "explode", "")? == "[97,98,99]"
+}
+
+test "jq scalar conversion and rounding" {
+    assert jq_test_fn("-1.5", "floor", "")? == "-2"
+    assert jq_test_fn("-1.5", "ceil", "")? == "-1"
+    assert jq_test_fn("-1.5", "round", "")? == "-2"
+    assert jq_test_fn("-1.5", "abs", "")? == "1.5"
+    assert jq_test_fn("-123", "length", "")? == "123"
+    assert jq_test_fn(r#""123""#, "tonumber", "")? == "123"
+    assert jq_test_fn("123", "tostring", "")? == r#""123""#
+    assert jq_test_fn("[1]", "tojson", "")? == r#""[1]""#
+    assert jq_test_fn(r#""[1]""#, "fromjson", "")? == "[1]"
+    assert (try jq_test_fn(r#"" 2 ""#, "tonumber", "")).is_err()
+    assert (try jq_test_fn("1", "unknown", "")).is_err()
+    assert (try jq_test_fn("[]", "flatten", "-1")).is_err()
+}
+
+test "jq object iteration follows sorted keys and accepts entry aliases" {
+    let obj = r#"{"z":"z","a":"a"}"#
+    assert jq_test_fn(obj, "add", "")? == r#""az""#
+    assert jq_test_fn(obj, "join", r#"",""#)? == r#""a,z""#
+    assert jq_test_fn(obj, "to_entries", "")? == r#"[{"key":"a","value":"a"},{"key":"z","value":"z"}]"#
+    assert jq_test_fn("[2]", "to_entries", "")? == r#"[{"key":0,"value":2}]"#
+    let entries = r#"[{"key":"a","value":2},{"Key":"a","Value":false},{"name":"b"}]"#
+    assert jq_test_fn(entries, "from_entries", "")? == r#"{"a":false,"b":null}"#
+    assert jq_test_fn("[233,127861]", "implode", "")? == r#""é🍵""#
+    assert jq_test_fn("[1]", "has", "0.5")? == "true"
+    assert jq_test_fn("null", "first", "")? == "null"
+}
+
+test "jq indices preserve overlapping matches and scalar offsets" {
+    assert jq_test_fn(r#""🍵aéa""#, "indices", r#""a""#)? == "[1,3]"
+    assert jq_test_fn(r#""aaa""#, "indices", r#""aa""#)? == "[0,1]"
+    assert jq_test_fn(r#""abc""#, "index", r#""""#)? == "null"
+    assert jq_test_fn("[1,1,1]", "indices", "[1,1]")? == "[0,1]"
+    assert jq_test_fn("[1,2,1]", "rindex", "1")? == "2"
+    assert jq_test_fn("[1,1,2]", "index", "[1,2]")? == "1"
+    assert jq_test_fn("[1,2]", "index", "3")? == "null"
+}

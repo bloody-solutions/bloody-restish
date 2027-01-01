@@ -1,0 +1,53 @@
+namespace bloody_restish
+
+// jq reports overlapping matches. String offsets count Unicode code points.
+priv fn jq_index_result(hits: Vec<u64>, name: str) -> std.json.Value {
+    if name == "indices" {
+        let out = std.buf.new<std.json.Value>()
+        for hit in hits { out.push(std.json.Value.from_u64(hit)) }
+        return .List { items: move out }
+    }
+    if hits.is_empty() { return .Null }
+    std.json.Value.from_u64(hits[if name == "index" { 0 } else { hits.len() - 1 }])
+}
+
+priv fn jq_indices(v: std.json.Value, needle: std.json.Value, name: str) -> std.json.Value fails { Problem } {
+    if v.is_null() { return .Null }
+    let hits: Vec<u64> = []
+    let large = Problem { message: "Too many jq index comparisons" }
+    if v is .Str { value: s } && needle is .Str { value: sub } {
+        if sub.is_empty() || sub.len() > s.len() { return jq_index_result(hits, name) }
+        let offset: u64 = 0
+        let pos: u64 = 0
+        let budget: u64 = 64 * 1024 * 1024
+        while offset <= s.len() - sub.len() {
+            if s.byte(offset) == sub.byte(0) {
+                if sub.len() > budget { fail large }
+                budget -= sub.len()
+                if s[offset..s.len()].starts_with(sub) {
+                    if hits.len() >= 250_000 { fail large }
+                    hits.push(pos)
+                    if name == "index" { break }
+                }
+            }
+            offset += std.text.decode_char(s, offset).len
+            pos += 1
+        }
+    } else if v is .List { items } {
+        let budget: u64 = 1_000_000
+        for i in 0..items.len() {
+            if needle is .List { items: pattern } {
+                if pattern.len() == 0 || pattern.len() > items.len() - i { break }
+                let mismatch = for j in 0..pattern.len() {
+                    if budget == 0 { fail large }
+                    budget -= 1
+                    if !(jq_order(items[i+j], pattern[j]) is .Equal) { break true }
+                } else { false }
+                if mismatch { continue }
+            } else if !(jq_order(items[i], needle) is .Equal) { continue }
+            hits.push(i)
+            if name == "index" { break }
+        }
+    } else { fail Problem { message: "Expected jq array or string for index" } }
+    jq_index_result(hits, name)
+}

@@ -1,0 +1,47 @@
+namespace bloody_restish
+
+priv fn jq_compute(a: str, op: str, b: str) -> str fails { Problem } {
+    let x = std.json.Value.parse(a) catch { _ => fail Problem { message: "Bad test input" } }
+    let y = std.json.Value.parse(b) catch { _ => fail Problem { message: "Bad test input" } }
+    jq_binary(x, op, y)?.encode()
+}
+
+test "jq numbers preserve integer precision and reject arithmetic errors" {
+    assert jq_compute("18446744073709551615", "+", "1")? == "18446744073709551616"
+    assert jq_compute("5", "-", "6")? == "-1"
+    assert jq_compute("-7", "%", "3")? == "-1"
+    assert jq_compute("5.5", "%", "2.1")? == "1"
+    assert jq_compute("6", "/", "2")? == "3"
+    assert jq_compute("5", "/", "2")? == "2.5"
+    assert jq_compute("2", "*", "3")? == "6"
+    assert (try jq_compute("1", "/", "0")).is_err()
+    assert (try jq_compute("1", "%", "0.5")).is_err()
+}
+
+test "jq string, array and object operators" {
+    assert jq_compute("null", "+", "true")? == "true"
+    assert jq_compute("[1,2,1,3]", "-", "[1,3]")? == "[2]"
+    assert jq_compute("[1]", "+", "[2]")? == "[1,2]"
+    assert jq_compute(r#""abc""#, "*", "0")? == r#""""#
+    assert jq_compute("2", "*", r#""hi""#)? == r#""hihi""#
+    assert jq_compute(r#""abc""#, "*", "-1")? == "null"
+    assert jq_compute(r#""é,🍵,""#, "/", r#"",""#)? == r#"["é","🍵",""]"#
+    assert jq_compute(r#""é🍵""#, "/", r#""""#)? == r#"["é","🍵"]"#
+    assert (try jq_compute(r#""hi""#, "*", "8000000")).is_err()
+    let a = r#"{"x":{"a":1},"z":1}"#
+    let b = r#"{"x":{"b":2},"y":3}"#
+    assert jq_compute(a, "+", b)? == r#"{"x":{"b":2},"z":1,"y":3}"#
+    assert jq_compute(a, "*", b)? == r#"{"x":{"a":1,"b":2},"z":1,"y":3}"#
+}
+
+test "jq comparisons use structural order and truthiness" {
+    assert jq_compute("0", "and", "[]")? == "true"
+    assert jq_compute("null", "or", "false")? == "false"
+    assert jq_compute("[1,2]", "<", "[1,3]")? == "true"
+    assert jq_compute("[1,2]", ">", "[1]")? == "true"
+    assert jq_compute(r#"{"x":3}"#, "<=", r#"{"x":1,"y":2}"#)? == "true"
+    assert jq_compute(r#"{"a":3,"b":[1]}"#, "==", r#"{"b":[1.0],"a":3}"#)? == "true"
+    assert jq_compute("9007199254740993", "!=", "9007199254740992")? == "true"
+    assert jq_compute("18446744073709551617", ">", "18446744073709551616")? == "true"
+    assert jq_compute("[]", ">=", "{}")? == "false"
+}

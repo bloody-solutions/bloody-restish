@@ -1,0 +1,52 @@
+namespace bloody_restish
+
+// Accept the integer second hints used by Restish, plus explicit ms/s/m
+// suffixes on X-Retry-In. Clamp before multiplying to avoid overflow.
+priv fn retry_hint(headers: http.ClientHeaders, limit_ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    if headers.get("Retry-After") is .Some(raw) && http.parse_retry_after_ns(raw) is .Some(ns) {
+        if ns > 0 || http.parse_retry_after_secs(raw).is_some() {
+            return .Some(std.num.min(ns, limit_ms * 1_000_000) / 1_000_000)
+        }
+    }
+    let text = headers.get("X-Retry-In")?
+    let raw = text.trim()
+    let ms = raw.ends_with("ms")
+    let minutes = raw.ends_with("m")
+    let suffix: u64 = if ms { 2 } else if minutes || raw.ends_with("s") { 1 } else { 0 }
+    let scale: u64 = if ms { 1 } else if minutes { 60_000 } else { 1000 }
+    let value = http.parse_retry_after_secs(raw[0..raw.len() - suffix])?
+    .Some(std.num.min(limit_ms, std.num.min(limit_ms, value) * scale))
+}
+
+// One budget covers both transport failures and transient HTTP responses.
+// Never repeat a request body or a write without an explicit opt-in.
+fn retry_send(req: http.ClientRequest, opts: Options) -> http.ClientResponse
+    needs { http.Client, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let safe = req.method is .Get | .Head && req.body.is_empty()
+    if opts.retries == 0 || (!safe && !opts.retry_unsafe) { return send(req, opts.verbose)? }
+    if !safe && !opts.silent {
+        std.sys.Stdio.eprintln("warning: --rsh-retry-unsafe can repeat side effects for ${http.method_name(req.method)}")
+    }
+    let base: u64 = 1000
+    for attempt in 0..opts.retries {
+        let hint: Option<u64> = match try send_attempt(req, opts.verbose) {
+            .Ok(resp) => {
+                if !(resp.status is 408 | 429 | 500 | 502 | 503 | 504) { return resp }
+                retry_hint(resp.headers, opts.retry_wait_ms)
+            },
+            .Err(err) => {
+                let .Request { kind, .. } = err else { fail request_error(req, err) }
+                if !(kind is .Connect | .Dns | .Timeout | .Transport | .BodyRead) {
+                    fail request_error(req, err)
+                }
+                .None
+            },
+        }
+        let rng = std.rand.seeded(std.sys.Clock.now())
+        let wait = hint ?? (base / 2 + rng.range_u64(0, base))
+        if !opts.silent { std.sys.Stdio.eprintln("warning: retry ${attempt + 1}/${opts.retries} in ${wait}ms") }
+        std.time.sleep(std.time.millis(wait.to_i64()))
+        base *= 2
+    }
+    send(req, opts.verbose)?
+}

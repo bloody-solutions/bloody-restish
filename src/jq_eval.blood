@@ -1,0 +1,76 @@
+namespace bloody_restish
+
+// Bound both work and materialised streams, including intermediate fan-out.
+@derive(Copy)
+priv struct JqBudget { calls: u64 = 0, bytes: u64 = 0 }
+
+priv fn jq_emit(mut ctx: JqBudget, mut out: Vec<std.json.Value>, move value: std.json.Value) fails { Problem } {
+    ctx.bytes += value.encode().len() + 16
+    if ctx.bytes > 128 * 1024 * 1024 || out.len() >= 250_000 {
+        fail Problem { message: "jq result too large" }
+    }
+    out.push(move value)
+}
+
+priv fn jq_array(values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(value.clone()) }
+    .List { items }
+}
+
+priv fn jq_result(values: Vec<std.json.Value>) -> std.json.Value {
+    if values.is_empty() { return .Null }
+    if values.len() == 1 { return values[0].clone() }
+    jq_array(values)
+}
+
+priv fn jq_eval(mut ctx: JqBudget, input: std.json.Value, raw: str, depth: u64) -> Vec<std.json.Value> fails { Problem } {
+    ctx.calls += 1
+    if depth > 48 || ctx.calls > 500_000 { fail Problem { message: "jq expression too complex" } }
+    let s = raw.trim()
+    if s.is_empty() { fail jq_syntax() }
+    let op = jq_operator(s)?
+    if op.symbol.is_empty() { return jq_atom(mut ctx, input, s, depth+1)? }
+    let lhs = s[0..op.pos].trim()
+    let rhs = s[op.pos+op.symbol.len()..s.len()].trim()
+    if lhs.is_empty() || rhs.is_empty() { fail jq_syntax() }
+    let left = jq_eval(mut ctx, input, lhs, depth+1)?
+    let out: Vec<std.json.Value> = []
+    if op.symbol == "|" {
+        for v in left {
+            let emitted = jq_eval(mut ctx, v, rhs, depth+1)?
+            for item in emitted { jq_emit(mut ctx, mut out, item.clone())? }
+        }
+        return out
+    }
+    if op.symbol == "//" {
+        for v in left { if jq_truthy(v) { out.push(v.clone()) } }
+        if out.is_empty() { return jq_eval(mut ctx, input, rhs, depth+1)? }
+        return out
+    }
+    if op.symbol == "," {
+        let rest = jq_eval(mut ctx, input, rhs, depth+1)?
+        for v in rest { jq_emit(mut ctx, mut left, v.clone())? }
+        return left
+    }
+    // gojq nests the left stream inside the right stream for arithmetic
+    // and comparisons. Boolean operators short-circuit on the left.
+    if !(op.symbol is "and" | "or") {
+        let rhs_values = jq_eval(mut ctx, input, rhs, depth+1)?
+        for b in rhs_values {
+            for a in left { jq_emit(mut ctx, mut out, jq_binary(a, op.symbol, b)?)? }
+        }
+        return out
+    }
+    let right: Vec<std.json.Value> = []
+    let evaluated = false
+    for a in left {
+        if (op.symbol == "and" && !jq_truthy(a)) || (op.symbol == "or" && jq_truthy(a)) {
+            jq_emit(mut ctx, mut out, .Bool { value: jq_truthy(a) })?
+            continue
+        }
+        if !evaluated { right = jq_eval(mut ctx, input, rhs, depth+1)?; evaluated = true }
+        for b in right { jq_emit(mut ctx, mut out, jq_binary(a, op.symbol, b)?)? }
+    }
+    out
+}

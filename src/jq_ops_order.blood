@@ -1,0 +1,59 @@
+namespace bloody_restish
+
+priv fn jq_truthy(v: std.json.Value) -> bool {
+    !v.is_null() && (v.as_bool() ?? true)
+}
+
+priv struct JqMember { key: str, pos: u64 }
+
+priv fn jq_members(obj: std.json.Value) -> Vec<JqMember> {
+    let order: Vec<JqMember> = []
+    if obj is .Object { keys, .. } {
+        for i in 0..obj.len() { order.push(JqMember { key: keys[i].clone(), pos: i }) }
+        order.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    }
+    move order
+}
+
+priv fn jq_size_order(a: u64, b: u64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+// jq compares the complete sorted key sequences before looking at any values.
+priv fn jq_order(a: std.json.Value, b: std.json.Value) -> Ordering {
+    if a is .Object { values: left, .. } {
+        let .Object { values: right, .. } = b else { return .Greater }
+        let x = jq_members(a)
+        let y = jq_members(b)
+        for i in 0..std.num.min<u64>(x.len(), y.len()) {
+            let order = std.text.cmp(x[i].key, y[i].key)
+            if !(order is .Equal) { return order }
+        }
+        if x.len() != y.len() { return jq_size_order(x.len(), y.len()) }
+        for i in 0..x.len() {
+            let order = jq_order(left[x[i].pos], right[y[i].pos])
+            if !(order is .Equal) { return order }
+        }
+        return .Equal
+    }
+    if b.is_object() { return .Less }
+    if a is .List { items: xs } {
+        let .List { items: ys } = b else { return .Greater }
+        for i in 0..std.num.min<u64>(xs.len(), ys.len()) {
+            let order = jq_order(xs[i], ys[i])
+            if !(order is .Equal) { return order }
+        }
+        return jq_size_order(xs.len(), ys.len())
+    }
+    if b.is_array() { return .Less }
+    if a is .Number { value: x } && b is .Number { value: y } {
+        if (x.text.len() > 18 || y.text.len() > 18) && jq_integer(a) is .Some(m) && jq_integer(b) is .Some(n) {
+            if m < n { return .Less }
+            if m > n { return .Greater }
+            return .Equal
+        }
+    }
+    query_order(a, b)
+}

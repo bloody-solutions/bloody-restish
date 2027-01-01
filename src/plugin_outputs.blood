@@ -34,9 +34,9 @@ priv fn command_output(msg: cbor.Value, kind: str, opts: Options)
     if kind == "response" {
         let resp = plugin_response(msg)?
         if opts.output.starts_with("plugin:") {
-            run_formatter(load_formatter(opts.output)?, resp, opts.filter)?
+            run_formatter(load_formatter(opts.output)?, resp, opts.filter, opts.filter_lang)?
         } else {
-            render(resp, opts.filter, opts.output, opts.include, opts.columns, opts.sort_by)?
+            render(resp, opts.filter, opts.output, opts.include, opts.columns, opts.sort_by, opts.filter_lang)?
         }
     } else if kind is "stdout-data" | "stderr-data" {
         let .Some(.Bytes { v }) = msg.get_text("data") else { fail Problem { message: "Expected plugin bytes" } }

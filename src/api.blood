@@ -47,15 +47,9 @@ fn api(opts: Options) -> u8
     } else if words[1] == "sync" && words.len() == 3 {
         load_api(name)?.base.clone()
     } else { fail Problem { message: "Use api connect NAME URL or api sync NAME" } }
-    let raw = if opts.spec.is_empty() { fetch_text("$base/openapi.json", opts)? }
-        else if opts.spec.starts_with("https://") || opts.spec.starts_with("http://") {
-            let url = url_for(opts.spec)?
-            let site = std.url.parse(base) catch { _ => fail Problem { message: "Invalid base" } }
-            let source = std.url.parse(url) catch { _ => fail Problem { message: "Invalid spec URL" } }
-            if source.origin() != site.origin() { fail Problem { message: "Use a local file for a cross-origin spec" } }
-            fetch_text(url, opts)?
-        } else { read_text(opts.spec)? }
-    let spec = spec_json(plugin_spec(raw, opts, base)?)?
+    let source = spec_source(base, opts)?
+    let loader = Options { loader: opts.loader.clone(), spec: source.path.clone() }
+    let spec = spec_json(plugin_spec(source.text, loader, base)?)?
     let help = operations(spec)?
     let record = Connection { base: move base, spec: move spec }
     std.sys.Fs.make_dir_all(directory()?)?

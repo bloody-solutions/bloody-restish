@@ -1,0 +1,66 @@
+namespace bloody_restish
+
+priv fn jq_test(expr: str) -> str fails { Problem } {
+    let resp = http.ClientResponse { status: 201, body: std.bytes.of_str(r#"{"items":[{"price":2},{"price":3}]}"#) }
+    select_value(resp, expr, "jq")?.encode()
+}
+
+test "jq is native, explicit or automatic, and independent of shorthand" {
+    let expr = ".body.items | map(.price) | add"
+    let opts = parse(["-f", expr.clone(), "--rsh-filter-lang", "jq"])?
+    assert opts.filter_lang == "jq" && opts.filter == expr
+    assert jq_test(expr)? == "5"
+    assert rendered(r#"{"items":[{"price":2},{"price":3}]}"#, expr, "json")? == "5\n"
+    let resp = page_fixture("[0,1,2]", "")?
+    assert select_value(resp, "body[0:1]", "shorthand")?.encode() == "[0,1]"
+    assert select_value(resp, ".body[0:1]", "jq")?.encode() == "[0]"
+    assert (try select_value(resp, "body[0:1]", "jq")).is_err()
+    assert (try parse(["--rsh-filter-lang", "invalid"])).is_err()
+}
+
+test "jq sees status, duplicate headers, links and the body on the same response" {
+    let resp = page_fixture("null", "</items?p=2>; rel=\"next\"")?
+    resp.url = "https://example.test/items"
+    resp.headers.append("X-Test", "a")?
+    resp.headers.append("X-Test", "b")?
+    assert select_value(resp, r#".headers["X-Test"]"#)?.as_str() == .Some("a")
+    assert select_value(resp, r#".headers_all["X-Test"]"#)?.encode() == r#"["a","b"]"#
+    assert select_value(resp, ".links.next")?.as_str() == .Some("https://example.test/items?p=2")
+    assert select_value(resp, "[.status,.body,.proto]")?.encode() == r#"[200,null,"HTTP/1.1"]"#
+}
+
+test "jq operators preserve precedence, stream order and short-circuiting" {
+    assert jq_test("(1,2) + (10,20)")? == "[11,12,21,22]"
+    assert jq_test("2 + 3 * 4 - 1")? == "13"
+    assert jq_test("false and (1/0)")? == "false"
+    assert jq_test("true or (1/0)")? == "true"
+    assert jq_test("0 // (1/0)")? == "0"
+    assert jq_test("empty // 7")? == "7"
+    assert jq_test("(.body.items[] | .price) | select(. > 2)")? == "3"
+    assert jq_test("[.body.items[] | select(.price > 5)]")? == "[]"
+    assert jq_test(".body.items[] | select(.price > 5)")? == "null"
+    assert jq_test(r#"["a|b","a,b",":","]"] | join("/")"#)? == r#""a|b/a,b/:/]""#
+    assert jq_test(r#""aé☕🍀z" | .[1:-1]"#)? == r#""é☕🍀""#
+}
+
+test "invalid, deeply nested and oversized filters return a problem" {
+    for s in ["(1]", ".foo.", ".body |", ".body || .", ".body.items | map(.) | unsupported", "{}", "[]"] {
+        if s == "{}" || s == "[]" { assert jq_test(s)? == s }
+        else { assert (try jq_test(s)).is_err() }
+    }
+    let nested = "."
+    for _ in 0..60 { nested = "($nested)" }
+    assert (try jq_test(nested)).is_err()
+    let large = "."
+    for _ in 0..4100 { large.push("a") }
+    assert (try jq_test(large)).is_err()
+}
+
+test "live SSE records are jq inputs before collection" {
+    provide { std.sys.Stdio.Capture } {
+        let state = LiveRecords { sse: true, response: http.ClientResponse { status: 200 } }
+        let opts = parse(["-f", ".body.data | add", "--rsh-filter-lang", "jq"])?
+        assert feed_records(mut state, b"data: [2,3]\n\ndata: [4,5]\n\n", true, opts)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "5\n9\n"
+    }
+}

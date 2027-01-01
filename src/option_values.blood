@@ -49,10 +49,11 @@ priv fn set_option(mut opts: Options, key: str, move value: str) fails { Problem
             if key == "--rsh-max-pages" { opts.max_pages = n }
             else if key == "--rsh-max-items" { opts.max_items = n }
             else if n > 5 { fail Problem { message: "At most five retries are allowed" } }
-            else { opts.retries = n }
+            else { opts.retry_explicit = true; opts.retries = n }
         },
         "--rsh-filter-lang" => {
             if !(value is "shorthand" | "jq") { fail Problem { message: "Use shorthand or jq" } }
+            opts.filter_lang = move value
         },
         "--url-template" => opts.url_template = move value,
         "-m" | "--match" => opts.match_expr = move value,

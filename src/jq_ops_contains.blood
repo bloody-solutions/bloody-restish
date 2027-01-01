@@ -1,0 +1,45 @@
+namespace bloody_restish
+
+priv fn jq_type(v: std.json.Value) -> str {
+    if v.is_null() { return "null" }
+    if v.is_bool() { return "boolean" }
+    if v.is_number() { return "number" }
+    if v.is_str() { return "string" }
+    if v.is_array() { return "array" }
+    "object"
+}
+
+priv fn jq_has(v: std.json.Value, key: std.json.Value) -> bool fails { Problem } {
+    if v.is_null() { return false }
+    if v.is_object() && key is .Str { value } { return v.get_view(value) is .Some(_) }
+    if v.is_array() && key.is_number() {
+        let .Some(index) = key.as_f64() else { return false }
+        return std.f64.trunc(index) >= 0.0 && std.f64.trunc(index) < v.len().to_f64()
+    }
+    fail Problem { message: "Invalid jq key or index" }
+}
+
+priv fn jq_contains(v: std.json.Value, sub: std.json.Value, mut remaining: u64) -> bool fails { Problem } {
+    if remaining == 0 { fail Problem { message: "Too many jq containment comparisons" } }
+    remaining -= 1
+    if v is .Str { value } && sub is .Str { value: needle } { return value.contains(needle) }
+    if v is .List { items } && sub is .List { items: wanted } {
+        for j in 0..wanted.len() {
+            let found = for i in 0..items.len() {
+                if jq_contains(items[i], wanted[j], mut remaining)? { break true }
+            } else { false }
+            if !found { return false }
+        }
+        return true
+    }
+    if v is .Object { keys, values } && sub is .Object { keys: names, values: wanted } {
+        let index: Map<str, u64> = Map.new()
+        for i in 0..v.len() { index.insert(keys[i].clone(), i) }
+        for j in 0..sub.len() {
+            let .Some(i) = index.lookup(names[j]) else { return false }
+            if !jq_contains(values[i], wanted[j], mut remaining)? { return false }
+        }
+        return true
+    }
+    jq_order(v, sub) is .Equal
+}

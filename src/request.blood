@@ -29,32 +29,48 @@ fn request(method: http.Method, target: str, opts: Options, move body: http.Clie
 }
 
 // Keep credentials, paths, request bodies and query strings out of diagnostics.
-fn send(req: http.ClientRequest, verbose: bool) -> http.ClientResponse
-    needs { http.Client, std.sys.Stdio } fails { Problem } {
+priv fn send_attempt(req: http.ClientRequest, verbose: bool) -> http.ClientResponse
+    needs { http.Client, std.sys.Stdio } fails { http.ClientError } {
     if verbose {
-        let url = std.url.parse(req.url) catch { std.Malformed { .. } => fail Problem { message: "Invalid URL" } }
+        let url = std.url.parse(req.url) catch {
+            std.Malformed { .. } => fail http.ClientError.Request {
+                method: req.method, url: "", kind: .InvalidUrl { detail: "" },
+            }
+        }
         std.sys.Stdio.eprintln("> ${http.method_name(req.method)} ${url.origin()} (${req.body.len()} bytes)")
     }
-    let resp = http.Client.execute(req) catch {
-        http.ClientError.Request { kind, .. } => {
-            let why = match kind {
-                .Dns { .. } => "DNS lookup failed",
-                .Tls { .. } => "TLS handshake or certificate validation failed",
-                .Connect { .. } => "Connection failed",
-                .Timeout { .. } => "Request timed out",
-                .InvalidHeader { .. } => "Invalid request header",
-                .InvalidUrl { .. } => "Invalid request URL",
-                _ => "Request failed",
-            }
-            fail Problem { message: why }
-        },
-        http.ClientError.Response { kind, .. } => {
-            if kind is .BodyTooLarge { .. } { fail Problem { message: "Response exceeds ${req.max_response_bytes} bytes" } }
-            fail Problem { message: "Failed to read the HTTP response" }
-        },
+    // Bound both wire and expanded bytes. Range and explicit Accept-Encoding
+    // requests keep their original response bytes and headers.
+    let resp = provide { http.Client.Decompress(req.max_response_bytes) } {
+        http.Client.execute(req)?
     }
     if verbose { std.sys.Stdio.eprintln("< HTTP ${resp.status} (${resp.body.len()} bytes)") }
     resp
+}
+
+priv fn request_error(req: http.ClientRequest, err: http.ClientError) -> Problem {
+    let why = match err {
+        .Request { kind, .. } => match kind {
+            .Dns { .. } => "DNS lookup failed",
+            .Tls { .. } => "TLS handshake or certificate validation failed",
+            .Connect { .. } => "Connection failed",
+            .Timeout { .. } => "Request timed out",
+            .InvalidHeader { .. } => "Invalid request header",
+            .InvalidUrl { .. } => "Invalid request URL",
+            _ => "Request failed",
+        },
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => "Response exceeds ${req.max_response_bytes} bytes",
+            .Decode { .. } => "Failed to decode the HTTP response",
+            _ => "Failed to read the HTTP response",
+        },
+    }
+    Problem { message: move why }
+}
+
+fn send(req: http.ClientRequest, verbose: bool) -> http.ClientResponse
+    needs { http.Client, std.sys.Stdio } fails { Problem } {
+    send_attempt(req, verbose) catch { err => fail request_error(req, err) }
 }
 
 fn read_text(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {

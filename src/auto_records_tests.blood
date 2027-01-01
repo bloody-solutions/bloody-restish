@@ -1,0 +1,60 @@
+namespace bloody_restish
+
+test "finite streams select each event or line and respect the item limit" {
+    provide { std.sys.Stdio.Capture } {
+        let resp = page_fixture("data: {\"n\":1}\n\ndata: {\"n\":2}\n\n", "")?
+        resp.headers.set("Content-Type", "text/event-stream; charset=utf-8")?
+        assert !render_records(resp, Options {})?
+        assert render_records(resp, Options { max_items: 1 })?
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"n\":1}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert render_records(resp, Options { filter: "body.data.n", output: "lines" })?
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\n2\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        resp.headers.set("Content-Type", "application/x-ndjson")?
+        resp.body = std.bytes.of_str("{\"n\":2}\n{\"n\":3}")
+        assert render_records(resp, Options { filter: ".body.n * 2", output: "lines" })?
+        assert std.sys.Stdio.Capture.stdout_text()? == "4\n6\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert render_records(resp, Options { filter: ".body | map(.n) | add", collect: true })?
+        assert std.sys.Stdio.Capture.stdout_text()? == "5\n"
+    }
+}
+
+test "shorthand field access projects a JSON array, including collected pages" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let req = http.ClientRequest.get("https://example.test/items")
+        let first = page_fixture("[{\"n\":1}]", "</next>; rel=next")?
+        http.ClientStubCtrl.on_get("/next", 200, "[{\"n\":2}]")
+        let resp = pages(req, Options {}, move first)?
+        assert select_value(resp, "body.n")?.encode() == "[1,2]"
+        assert select_value(resp, "body[0].n")?.encode() == "1"
+        assert (try select_value(resp, ".body.n", "jq")).is_err()
+    }
+}
+
+test "missing fields and explicit nulls differ in shorthand list projections" {
+    let source = r#"{"items":[{"x":null,"c":[{"n":1},{"n":2}]},{"c":[{"n":3}]},{"x":false},{"x":0}]}"#
+    let resp = page_fixture(source, "")?
+    assert select_value(resp, "body.items.x")?.encode() == "[null,false,0]"
+    assert select_value(resp, "body.items[].x")?.encode() == "[null,false,0]"
+    assert select_value(resp, "body.items.c.n")?.encode() == "[[1,2],[3]]"
+    assert select_value(resp, "body.items[44]")?.is_null()
+    assert select_value(resp, "body.missing")?.is_null()
+    assert (try select_value(resp, "body.items..x")).is_err()
+    provide { std.sys.Stdio.Capture } {
+        assert !verify_response(resp, [expectation("body.missing=null")?])?
+    }
+}
+
+test "linked pages apply jq to individual records unless collection is requested" {
+    let data = "[{\"n\":1},{\"n\":2}]"
+    let resp = page_fixture(data, "</2>; rel=next")?
+    let opts = Options { filter: ".body.n" }
+    page_filter(mut resp, mut opts)?
+    assert resp.text()? == "[1,2]" && opts.filter.is_empty()
+    resp = page_fixture(data, "</2>; rel=next")?
+    opts = Options { collect: true, filter: ".body | map(.n) | add" }
+    page_filter(mut resp, mut opts)?
+    assert resp.text()? == data && select_value(resp, opts.filter)?.encode() == "3"
+}

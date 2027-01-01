@@ -77,9 +77,9 @@ priv fn formatter_input(name: str, status: u16, body: [u8]) -> Vec<u8> {
     e.finish()
 }
 
-fn run_formatter(plugin: (Formatter, str), resp: http.ClientResponse, filter: str)
+fn run_formatter(plugin: (Formatter, str), resp: http.ClientResponse, filter: str, lang: str)
     needs { std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    let data = cbor_encode(select_value(resp, filter)?)?
+    let data = cbor_encode(select_value(resp, filter, lang)?)?
     let input = formatter_input(plugin.1, resp.status, data)
     let out = run_plugin(plugin.0.path, "", input)?
     if std.sys.Stdio.is_tty(1) {

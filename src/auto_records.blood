@@ -1,0 +1,29 @@
+namespace bloody_restish
+
+// Finite SSE and NDJSON responses can use the live record selector too.
+// --stream additionally reads incrementally and can stop before the peer closes.
+priv fn render_records(resp: http.ClientResponse, opts: Options) -> bool
+    needs { std.sys.Stdio } fails { Problem, std.sys.IoError }
+{
+    if !resp.is_ok() || resp.method is .Head || !opts.middleware.is_empty() || !opts.parts.is_empty() ||
+       !opts.checks.is_empty() || opts.include || opts.output.starts_with("plugin:") { return false }
+    let sse = media_type(resp) == "text/event-stream"
+    if !sse && (!is_ndjson(resp) || next_link(resp.headers).is_some()) { return false }
+    if !opts.collect {
+        if !(opts.output is "" | "lines" | "ndjson") { return false }
+        if opts.filter.is_empty() && opts.output.is_empty() && opts.max_items == 0 { return false }
+    }
+    let head = http.ClientResponse {
+        status: resp.status, method: resp.method, headers: resp.headers.clone(), url: resp.url.clone(),
+    }
+    let state = LiveRecords { sse, data_only: true, response: move head }
+    let _ = feed_records(mut state, resp.bytes(), true, opts)?
+    if opts.collect && !opts.silent {
+        if state.count == 0 { state.collected.push_byte('[') }
+        state.collected.push_byte(']')
+        state.response.body = state.collected.into_vec()
+        let format = if opts.output.is_empty() { "json" } else { opts.output.clone() }
+        render(state.response, opts.filter, format, false, opts.columns, opts.sort_by, opts.filter_lang)?
+    }
+    true
+}

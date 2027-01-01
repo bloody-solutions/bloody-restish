@@ -1,0 +1,31 @@
+namespace bloody_restish
+
+// Without --rsh-collect Restish evaluates each item in a paginated
+// response independently. Keep the aggregate shape even for one item.
+priv fn page_filter(mut resp: http.ClientResponse, mut opts: Options) fails { Problem } {
+    if !resp.is_ok() || opts.filter.is_empty() || opts.collect || opts.no_paginate ||
+       resp.method != .Get || next_link(resp.headers).is_none() { return }
+    let .Ok(.List { items }) = try std.json.Value.parse_bytes(resp.bytes()) else { return }
+    let results = std.buf.new<std.json.Value>()
+    let budget: u64 = 16 * 1024 * 1024
+    for i in 0..items.len() {
+        let v = record_value(resp, items.get(i), opts)?
+        let used = v.encode().len()+1
+        if used > budget { fail Problem { message: "Filtered page results exceed 16 MiB" } }
+        budget -= used
+        results.push(move v)
+    }
+    let data: std.json.Value = .List { items: move results }
+    resp.body = std.bytes.of_str(data.encode())
+    opts.filter = ""
+    if opts.output.is_empty() { opts.output = "json" }
+}
+
+priv fn record_value(resp: http.ClientResponse, value: std.json.Value, opts: Options) -> std.json.Value fails { Problem } {
+    if is_jq(opts.filter, opts.filter_lang) { return jq_response(resp, value, opts.filter)? }
+    if opts.filter.is_empty() || opts.filter == "body" { return value.clone() }
+    if opts.filter is "status" | "headers" || opts.filter.starts_with("headers.") {
+        return select_value(resp, opts.filter, opts.filter_lang)?
+    }
+    short_select(value, opts.filter)?
+}

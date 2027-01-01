@@ -52,7 +52,7 @@ fn print_request(req: http.ClientRequest, parts: str) needs { std.sys.Stdio } fa
 
 fn print_response(resp: http.ClientResponse, opts: Options) needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let parts = opts.parts
-    if parts.is_empty() { return render(resp, opts.filter, opts.output, opts.include, opts.columns, opts.sort_by)? }
+    if parts.is_empty() { return render(resp, opts.filter, opts.output, opts.include, opts.columns, opts.sort_by, opts.filter_lang)? }
     if parts.contains("h") {
         let line = "HTTP ${resp.status} ${http.reason(resp.status)}"
         std.sys.Stdio.write_out(print_headers(line, resp.headers, parts.contains("c")))?
@@ -61,7 +61,7 @@ fn print_response(resp: http.ClientResponse, opts: Options) needs { std.sys.Stdi
     let output = if opts.output.is_empty() || opts.output == "json" {
         if parts.contains("p") { "auto" } else { "json" }
     } else { opts.output.clone() }
-    render(resp, opts.filter, output, false, opts.columns, opts.sort_by)?
+    render(resp, opts.filter, output, false, opts.columns, opts.sort_by, opts.filter_lang)?
 }
 
 test "print parts keep credentials and query values out of the header preview" {

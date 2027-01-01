@@ -28,7 +28,7 @@ fn execute(opts: Options) -> u8
     let external = opts.output.starts_with("plugin:")
     if !opts.parts.is_empty() && (opts.stream || external) { fail Problem { message: "Use --rsh-print with a buffered built-in format" } }
     if first is "bulk" | "edit" | "config" | "shell" | "cache" | "api" | "mcp" | "diff" | "plugin" | "doctor" | "links" {
-        if !opts.parts.is_empty() || opts.stream || external || opts.follow || opts.retry_unsafe || !opts.server.is_empty() {
+        if !opts.parts.is_empty() || opts.stream || external || opts.follow || opts.no_follow || opts.retry_unsafe || !opts.server.is_empty() {
             fail Problem { message: "Use request options with a URL or named operation" }
         }
         if !opts.oauth_authorize.is_empty() || !opts.oauth_url.is_empty() || !opts.oauth_device.is_empty() || !opts.oauth_secret.is_empty() || !opts.oauth_id.is_empty() || !opts.oauth_scope.is_empty() {

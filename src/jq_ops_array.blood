@@ -1,0 +1,87 @@
+namespace bloody_restish
+
+// Grow one result for the entire reduction, even for thousands of subarrays.
+priv fn jq_add(items: buf<std.json.Value>) -> std.json.Value fails { Problem } {
+    let kind = ""
+    let text = ""
+    let total: std.json.Value = .Null
+    let names = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..items.len() {
+        let v = items[i]
+        if v.is_null() { continue }
+        if kind.is_empty() { kind = jq_type(v) }
+        if kind != jq_type(v) { fail Problem { message: "Mixed jq add operands" } }
+        if v is .Str { value } { jq_append(mut text, value)? }
+        else if v is .List { items: xs } {
+            if values.len() + xs.len() > 250_000 { fail Problem { message: "Too many jq array elements" } }
+            for j in 0..xs.len() { values.push(xs[j].clone()) }
+        } else if v.is_object() {
+            jq_merge(mut names, mut values, v, false, mut positions)?
+        } else { total = jq_binary(total, "+", v)? }
+    }
+    if kind == "string" { return .Str { value: move text } }
+    if kind == "array" { return .List { items: move values } }
+    if kind == "object" { return .Object { keys: move names, values: move values } }
+    move total
+}
+
+priv fn jq_flatten(mut out: buf<std.json.Value>, items: buf<std.json.Value>, depth: u64) fails { Problem } {
+    for i in 0..items.len() {
+        if depth > 0 && items[i] is .List { items: nested } {
+            jq_flatten(mut out, nested, depth - 1)?
+        } else {
+            if out.len() >= 250_000 { fail Problem { message: "Too many jq array elements" } }
+            out.push(items[i].clone())
+        }
+    }
+}
+
+priv fn jq_aggregate(items: buf<std.json.Value>, name: str) -> std.json.Value fails { Problem } {
+    if name == "add" { return jq_add(items)? }
+    if name == "any" || name == "all" {
+        for i in 0..items.len() {
+            if jq_truthy(items[i]) == (name == "any") { return .Bool { value: name == "any" } }
+        }
+        return .Bool { value: name == "all" }
+    }
+    fail Problem { message: "Unsupported jq aggregate" }
+}
+
+priv fn jq_array_fn(items: buf<std.json.Value>, name: str) -> std.json.Value fails { Problem } {
+    let n = items.len()
+    if name == "first" || name == "last" {
+        if n == 0 { return .Null }
+        return items[if name == "first" { 0 } else { n - 1 }].clone()
+    }
+    if name == "min" || name == "max" {
+        if n == 0 { return .Null }
+        let best: u64 = 0
+        for i in 1..n {
+            if (jq_order(items[i], items[best]) is .Less) == (name == "min") { best = i }
+        }
+        return items[best].clone()
+    }
+    let out = std.buf.new<std.json.Value>()
+    if name == "from_entries" { return jq_from_entries(items)? }
+    if name == "implode" { return jq_implode(items)? }
+    if name == "to_entries" {
+        for i in 0..n { out.push(jq_entry(std.json.Value.from_u64(i), items[i])) }
+    } else if name == "reverse" {
+        for i in 0..n { out.push(items[n - 1 - i].clone()) }
+    } else if name == "sort" || name == "unique" {
+        let rows: Vec<std.json.Value> = []
+        for i in 0..n { rows.push(items[i].clone()) }
+        rows.sort_by { a, b => jq_order(a, b) }
+        for i in 0..n {
+            if name == "unique" && i > 0 && jq_order(rows[i-1], rows[i]) is .Equal { continue }
+            out.push(rows[i].clone())
+        }
+    } else if name == "flatten" {
+        jq_flatten(mut out, items, 256)?
+    } else if name == "keys" || name == "keys_unsorted" {
+        for i in 0..n { out.push(std.json.Value.from_u64(i)) }
+    } else { return jq_aggregate(items, name)? }
+    .List { items: move out }
+}

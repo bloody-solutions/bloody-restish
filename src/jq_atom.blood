@@ -1,0 +1,77 @@
+namespace bloody_restish
+
+priv fn jq_name(s: str) -> str fails { Problem } {
+    if s.starts_with("\"") {
+        let v = std.json.Value.parse(s) catch { _ => fail jq_syntax() }
+        if v.as_str() is .Some(key) { return key }
+        fail jq_syntax()
+    }
+    if s.is_empty() || std.text.is_ascii_digit(s.byte(0)) { fail jq_syntax() }
+    for i in 0..s.len() {
+        if !(std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_') { fail jq_syntax() }
+    }
+    s.clone()
+}
+
+priv fn jq_object(mut ctx: JqBudget, input: std.json.Value, s: str, depth: u64) -> Vec<std.json.Value> fails { Problem } {
+    let rows: Vec<std.json.Value> = [std.json.object().finish()]
+    if s.is_empty() { return rows }
+    for pair in jq_parts(s, ',')? {
+        let field = jq_parts(pair, ':')?
+        let key = jq_name(field[0])?
+        if field.len() > 2 { fail jq_syntax() }
+        let values: Vec<std.json.Value> = if field.len() == 1 {
+            [jq_lookup(input, key)?]
+        } else { jq_eval(mut ctx, input, field[1], depth)? }
+        let next: Vec<std.json.Value> = []
+        for row in rows {
+            for value in values {
+                let entry = std.json.object()
+                entry.push(key, value)
+                jq_emit(mut ctx, mut next, jq_binary(row, "+", entry.finish())?)?
+            }
+        }
+        rows = move next
+    }
+    rows
+}
+
+priv fn jq_atom(mut ctx: JqBudget, input: std.json.Value, s: str, depth: u64) -> Vec<std.json.Value> fails { Problem } {
+    if s.starts_with(".") { return jq_path(mut ctx, [input.clone()], s)? }
+    if s.starts_with("[") || s.starts_with("{") || s.starts_with("(") {
+        let end = jq_skip(s, 0)?
+        let arg = s[1..end-1].trim()
+        let rows: Vec<std.json.Value> = []
+        if s.starts_with("[") {
+            let items: Vec<std.json.Value> = if arg.is_empty() { [] } else { jq_eval(mut ctx, input, arg, depth)? }
+            rows.push(jq_array(items))
+        } else if s.starts_with("{") {
+            rows = jq_object(mut ctx, input, arg, depth)?
+        } else { rows = jq_eval(mut ctx, input, arg, depth)? }
+        if end == s.len() { return rows }
+        return jq_path(mut ctx, move rows, s[end..s.len()].trim())?
+    }
+    if (try std.json.Value.parse(s)) is .Ok(v) { return [move v] }
+    if s.starts_with("-") {
+        let out: Vec<std.json.Value> = []
+        let zero = std.json.Value.from_i64(0)
+        for v in jq_eval(mut ctx, input, s[1..s.len()], depth)? { out.push(jq_binary(zero, "-", v)?) }
+        return out
+    }
+    if (try s.find("(")) is .Ok(pos) {
+        if !s.ends_with(")") || jq_skip(s, pos)? != s.len() { fail jq_syntax() }
+        let name = s[0..pos].trim()
+        let arg = s[pos+1..s.len()-1].trim()
+        if arg.is_empty() { fail jq_syntax() }
+        return jq_call(mut ctx, input, name, arg, depth)?
+    }
+    if s == "empty" { return [] }
+    let keep = match s {
+        "values" => !input.is_null(), "nulls" => input.is_null(), "booleans" => input.is_bool(),
+        "objects" => input.is_object(), "arrays" => input.is_array(), "strings" => input.is_str(),
+        "numbers" => input.is_number(), "iterables" => input.is_array() || input.is_object(),
+        "scalars" => !input.is_array() && !input.is_object(),
+        _ => return [jq_builtin(input, s, [])?],
+    }
+    if keep { [input.clone()] } else { [] }
+}

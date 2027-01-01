@@ -1,0 +1,70 @@
+namespace bloody_restish
+
+priv fn jq_call(mut ctx: JqBudget, input: std.json.Value, name: str, arg: str, depth: u64) -> Vec<std.json.Value> fails { Problem } {
+    let out: Vec<std.json.Value> = []
+    if name is "select" | "first" | "last" {
+        let values = jq_eval(mut ctx, input, arg, depth)?
+        if values.is_empty() { return [] }
+        if name == "first" { return [values[0].clone()] }
+        if name == "last" { return [values[values.len()-1].clone()] }
+        for v in values { if jq_truthy(v) { jq_emit(mut ctx, mut out, input.clone())? } }
+        return out
+    }
+    if name is "map" | "any" | "all" {
+        let parts = jq_parts(arg, ';')?
+        let source: Vec<std.json.Value> = []
+        if parts.len() == 1 { jq_iter(mut ctx, mut source, input)? }
+        else if parts.len() == 2 && name != "map" { source = jq_eval(mut ctx, input, parts[0], depth)? }
+        else { fail jq_syntax() }
+        for v in source {
+            let results = jq_eval(mut ctx, v, parts[parts.len()-1], depth)?
+            for item in results {
+                if name == "map" { jq_emit(mut ctx, mut out, item.clone())? }
+                else if jq_truthy(item) == (name == "any") { return [.Bool { value: name == "any" }] }
+            }
+        }
+        if name == "map" { return [jq_array(out)] }
+        return [.Bool { value: name == "all" }]
+    }
+    if name is "sort_by" | "group_by" | "unique_by" | "min_by" | "max_by" {
+        return [jq_sorted(mut ctx, input, name, arg, depth)?]
+    }
+    let args: Vec<std.json.Value> = []
+    for part in jq_parts(arg, ';')? {
+        let values = jq_eval(mut ctx, input, part, depth)?
+        if values.is_empty() { return [] }
+        if values.len() != 1 { fail Problem { message: "Expected a single value for this jq argument" } }
+        args.push(values[0].clone())
+    }
+    [jq_builtin(input, name, args)?]
+}
+
+priv fn jq_sorted(mut ctx: JqBudget, input: std.json.Value, name: str, arg: str, depth: u64) -> std.json.Value fails { Problem } {
+    let .List { items } = input else { fail Problem { message: "Expected an array for sorting" } }
+    let rows: Vec<QueryRow> = []
+    for i in 0..items.len() {
+        let keys = jq_eval(mut ctx, items.get(i), arg, depth)?
+        rows.push(QueryRow { index: i, key: jq_array(keys) })
+    }
+    rows.sort_by { a, b => jq_order(a.key, b.key) }
+    if name == "min_by" || name == "max_by" {
+        if rows.is_empty() { return .Null }
+        let pos = if name == "min_by" { 0 } else { rows.len()-1 }
+        return items.get(rows[pos].index).clone()
+    }
+    let result = std.buf.new<std.json.Value>()
+    let group = std.buf.new<std.json.Value>()
+    for i in 0..rows.len() {
+        let same = i > 0 && jq_order(rows[i-1].key, rows[i].key) is .Equal
+        let v = items.get(rows[i].index)
+        if name == "group_by" {
+            if !same && i > 0 {
+                result.push(.List { items: move group })
+                group = std.buf.new<std.json.Value>()
+            }
+            group.push(v.clone())
+        } else if name != "unique_by" || !same { result.push(v.clone()) }
+    }
+    if group.len() > 0 { result.push(.List { items: move group }) }
+    .List { items: move result }
+}

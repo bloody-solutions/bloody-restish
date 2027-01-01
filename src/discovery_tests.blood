@@ -1,0 +1,94 @@
+namespace bloody_restish
+
+priv fn discovery_root(link: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.append("Link", link)?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/root" }, 200, move headers, []))
+}
+
+priv fn discovery_document() -> str {
+    r#"{"openapi":"3.1.0","paths":{"/items":{"get":{"operationId":"listItems"}}}}"#
+}
+
+test "discovery registers the linked description and keeps secrets out of the connection" {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        discovery_root(r#"</spec.json?key=private>; rel="service-desc""#)?
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://example.test/spec.json?key=private" }, 200, discovery_document())
+        let args: Vec<str> = ["api", "connect", "books", "example.test/root", "-H", "Authorization: Bearer mock", "-v"]
+        assert api(parse(args)?)? == 0
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 2
+        for req in calls { assert req.headers.get("Authorization") == .Some("Bearer mock") }
+        let record = load_api("books")?
+        assert record.base == "https://example.test/root" && record.spec == discovery_document()
+        let shown = std.sys.Stdio.Capture.stdout_text()?
+        shown.push(std.sys.Stdio.Capture.stderr_text()?)
+        assert !shown.contains("private") && !shown.contains("mock")
+        let saved = read_text(file_for("books")?)?
+        assert !saved.contains("private") && !saved.contains("mock")
+        http.ClientStubCtrl.clear_routes()
+        discovery_root("</updated.yaml>; rel=service-desc")?
+        http.ClientStubCtrl.on_get("/updated.yaml", 200, "openapi: 3.0.0\npaths:\n  /new:\n    get:\n      operationId: changed\n")
+        assert api(parse(["api", "sync", "books"])?)? == 0
+        assert load_api("books")?.spec.contains("changed")
+    }
+}
+
+test "discovery rejects other origins, credentials, anchors, fragments and unrelated relations" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let link = "<//other.test/x>; rel=service-desc, <http://example.test/x>; rel=service-desc,"
+        link.push("<https://example.test:444/x>; rel=service-desc, <https://user@example.test/x>; rel=service-desc,")
+        link.push("</x#frag>; rel=service-desc, </x>; rel=service-desc; anchor=/y, </x>; rel=service-doc")
+        discovery_root(link)?
+        http.ClientStubCtrl.on_get("/root/openapi.json", 200, discovery_document())
+        let opts = Options { headers: ["Authorization: Bearer mock"] }
+        let result = discover_spec("https://example.test/root", opts)?
+        assert result.path == "https://example.test/root/openapi.json"
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 2 && calls[1].url == result.path
+    }
+}
+
+test "discovery handles multiple Link headers, quoted commas, relative targets and a bounded candidate list" {
+    let h = http.ClientHeaders.new()
+    h.append("Link", r#"<api.json>; title="first, link"; rel="about SERVICE-DESC""#)?
+    h.append("link", "<https://EXAMPLE.test:443/v1/api.json>; rel=service-desc, </two>; rel=service-desc")?
+    h.append("Link", "</three>; rel=service-desc, </four>; rel=service-desc")?
+    let urls = service_descriptions("https://example.test/v1/root", h)?
+    assert urls == ["https://example.test/v1/api.json", "https://example.test/two", "https://example.test/three"]
+}
+
+test "discovery skips stale descriptions and preserves explicit spec precedence" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.MemFs } {
+        discovery_root("</gone>; rel=service-desc, </invalid>; rel=service-desc")?
+        http.ClientStubCtrl.on_get("/gone", 404, "")
+        http.ClientStubCtrl.on_get("/invalid", 200, "{}")
+        http.ClientStubCtrl.on_get("/root/openapi.json", 200, discovery_document())
+        let base = "https://example.test/root"
+        assert spec_source(base, Options {})?.text == discovery_document()
+        assert http.ClientStubCtrl.request_count() == 4
+        let other = Options { spec: "https://other.test/spec.json" }
+        let blocked: Option<SpecSource> = try spec_source(base, other)
+        assert blocked.is_none()
+        assert http.ClientStubCtrl.request_count() == 4
+        http.ClientStubCtrl.on_get("/chosen", 200, "choice")
+        assert spec_source(base, Options { spec: "https://example.test/chosen" })?.text == "choice"
+        assert http.ClientStubCtrl.request_count() == 5
+    }
+}
+
+test "discovery never follows a redirect and strips signed queries from loader metadata" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        discovery_root("</moved>; rel=service-desc, </schema.yaml?sig=private>; rel=service-desc")?
+        let h = http.ClientHeaders.new()
+        h.append("Location", "https://other.test/document")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/moved" }, 302, move h, []))
+        http.ClientStubCtrl.on_get("/schema.yaml", 200, "loader input")
+        let opts = Options { loader: "sample", headers: ["X-Private: mock"] }
+        let source = discover_spec("https://example.test/root", opts)?
+        assert source.path == "https://example.test/schema.yaml"
+        assert source.text == "loader input"
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}

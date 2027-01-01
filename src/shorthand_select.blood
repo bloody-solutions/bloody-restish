@@ -1,0 +1,65 @@
+namespace bloody_restish
+
+// Shorthand projects an ordinary field through an array. A missing member
+// drops out of that projection, while a present null keeps its place.
+priv fn short_member(v: std.json.Value, tokens: Vec<str>, pos: u64, depth: u64, mut budget: u64)
+    -> Option<std.json.Value> fails { Problem }
+{
+    if depth > 64 || budget == 0 { fail Problem { message: "Shorthand projection too large" } }
+    budget -= 1
+    if pos == tokens.len() { return .Some(v.clone()) }
+    let part = tokens[pos]
+    if v is .List { items } {
+        if part == "[]" || !part.starts_with("[") {
+            let next = if part == "[]" { pos+1 } else { pos }
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let found = short_member(items.get(i), tokens, next, depth+1, mut budget)?
+                if found is .Some(item) { out.push(move item) }
+            }
+            return .Some(.List { items: move out })
+        }
+        let raw = part[1..part.len()-1]
+        let n = std.num.parse_u64(raw.strip_prefix("-") ?? raw.clone()) catch { _ => fail jq_syntax() }
+        if n > items.len() { return .None }
+        let i = if raw.starts_with("-") && n != 0 { items.len()-n } else { n }
+        if i >= items.len() { return .None }
+        return short_member(items.get(i), tokens, pos+1, depth+1, mut budget)?
+    }
+    let .Some(child) = v.get_view(part) else { return .None }
+    short_member(child, tokens, pos+1, depth+1, mut budget)?
+}
+
+// Run the original strict path first. That keeps single-field reads fast and
+// keeps the semantics of assertions and bulk resource lookups separate.
+priv fn short_select(v: std.json.Value, filter: str) -> std.json.Value fails { Problem } {
+    let err = match try project(v, filter) {
+        .Ok(value) => return value,
+        .Err(reason) => move reason,
+    }
+    if filter.len() > 4096 || !(filter.starts_with("body.") || filter.starts_with("body[")) { fail err }
+    let tokens: Vec<str> = []
+    let i: u64 = 4
+    while i < filter.len() {
+        let start = i
+        let c = filter.byte(i)
+        i += 1
+        if c == '.' {
+            while i < filter.len() && !(filter.byte(i) is '[' | '.') {
+                let b = filter.byte(i)
+                if !(std.text.is_ascii_alnum(b) || (b is '_' | '-') || b >= 128) { fail err }
+                i += 1
+            }
+            if i == start+1 { fail err }
+            tokens.push(filter[start+1..i].clone())
+        } else if c == '[' {
+            if i < filter.len() && filter.byte(i) == '-' { i += 1 }
+            while i < filter.len() && std.text.is_ascii_digit(filter.byte(i)) { i += 1 }
+            if i == filter.len() || filter.byte(i) != ']' || filter.byte(i-1) == '-' { fail err }
+            i += 1
+            tokens.push(filter[start..i].clone())
+        } else { fail err }
+    }
+    let budget: u64 = 1_000_000
+    short_member(v, tokens, 0, 0, mut budget)? ?? .Null
+}

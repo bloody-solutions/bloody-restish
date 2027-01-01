@@ -1,0 +1,63 @@
+namespace bloody_restish
+
+priv struct SpecSource { text: str, path: str }
+
+// A server may only point at HTTP resources on its own origin. Resolve first,
+// then check the exact canonical URL that will receive the user's headers.
+priv fn service_descriptions(root: str, headers: http.ClientHeaders) -> Vec<str> fails { Problem } {
+    let site = std.url.parse(root) catch { _ => fail Problem { message: "Invalid API base URL" } }
+    let links = link_targets(root, headers)?
+    let .Ok(.List { items }) = try std.json.Value.parse(links) else {
+        fail Problem { message: "Invalid service description links" }
+    }
+    let urls: Vec<str> = []
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let .Some(rel) = row.get_view("rel") else { continue }
+        let relations = std.text.ascii_lower_str(rel.as_str() ?? "")
+        if !relations.split_whitespace().contains("service-desc") { continue }
+        let .Some(target) = row.get_view("href") else { continue }
+        let .Ok(url) = try url_for(target.as_str() ?? "") else { continue }
+        let .Ok(parsed) = try std.url.parse(url) else { continue }
+        if parsed.origin() != site.origin() || url == site.href() || urls.contains(url) { continue }
+        urls.push(move url)
+        if urls.len() == 3 { break }
+    }
+    urls
+}
+
+priv fn discover_spec(base: str, opts: Options) -> SpecSource
+    needs { http.Client, std.sys.Stdio } fails { Problem } {
+    let root = if opts.words.len() == 4 { url_for(opts.words[3])? } else { base.clone() }
+    let req = request(.Get, root, opts, .Empty)?
+    let fallback = "$base/openapi.json"
+    // A missing root or a stale hint must not hide an existing default spec.
+    if (try send(req, opts.verbose)) is .Ok(resp) && resp.is_ok() {
+        let urls = service_descriptions(req.url, resp.headers) ?? []
+        for url in urls {
+            if url == fallback { continue }
+            let .Ok(text) = try fetch_text(url, opts) else { continue }
+            if opts.loader.is_empty() {
+                let .Ok(json) = try spec_json(text) else { continue }
+                if (try catalogue(json)).is_err() { continue }
+            }
+            // Signed query strings belong to this fetch only.
+            let path = url[0..(url.find("?") ?? url.len())].clone()
+            return SpecSource { text, path }
+        }
+    }
+    SpecSource { text: fetch_text(fallback, opts)?, path: fallback.clone() }
+}
+
+priv fn spec_source(base: str, opts: Options) -> SpecSource
+    needs { http.Client, std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if opts.spec.is_empty() { return discover_spec(base, opts)? }
+    if opts.spec.starts_with("https://") || opts.spec.starts_with("http://") {
+        let url = url_for(opts.spec)?
+        let site = std.url.parse(base) catch { _ => fail Problem { message: "Invalid base" } }
+        let source = std.url.parse(url) catch { _ => fail Problem { message: "Invalid spec URL" } }
+        if source.origin() != site.origin() { fail Problem { message: "Use a local file for a cross-origin spec" } }
+        return SpecSource { text: fetch_text(url, opts)?, path: url.clone() }
+    }
+    SpecSource { text: read_text(opts.spec)?, path: opts.spec.clone() }
+}
