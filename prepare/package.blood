@@ -1,0 +1,5 @@
+Package {
+    name: "prepare"
+    entry: "prepare.main"
+    toolchain: "0.0.30"
+}
