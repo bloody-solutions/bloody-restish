@@ -1,9 +1,9 @@
 # CLI benchmarks
 
 Bloody Restish had lower median and p95 times on all four workloads in
-this run. Starting a process accounts for much of the difference on small
-requests. The largest request also exposed a weakness in Bloody Restish.
-Its p95 was 2.6 times its median, compared with 1.7 times for Restish.
+the completed run. The 1,000-item case showed the most variation for
+Bloody Restish, with p95 at 3.3 times the median. Restish measured 2.0
+times its median on that case.
 
 We wanted to reduce the wait for a single command in a shell script. We
 measured elapsed time from process launch through exit and output capture.
@@ -16,10 +16,14 @@ All times are in microseconds per invocation. Lower is faster.
 
 | Workload | Bloody Restish median | Restish median | Bloody Restish p95 | Restish p95 |
 | --- | ---: | ---: | ---: | ---: |
-| `--version` | 1,067 | 21,226 | 1,766 | 53,515 |
-| GET and filter 1 item | 1,310 | 18,876 | 2,309 | 27,419 |
-| GET and filter 1,000 items | 1,623 | 20,396 | 3,394 | 34,295 |
-| GET and filter 100,000 items | 21,102 | 132,537 | 54,922 | 219,730 |
+| `--version` | 1,114 | 20,949 | 1,666 | 29,234 |
+| GET and filter 1 item | 1,382 | 18,787 | 2,248 | 27,013 |
+| GET and filter 1,000 items | 1,858 | 22,443 | 6,116 | 45,927 |
+| GET and filter 100,000 items | 23,784 | 142,087 | 31,401 | 377,140 |
+
+These are single-run results on shared hardware. A second run stopped
+during the largest workload when Restish reached the harness timeout.
+The table excludes that incomplete run.
 
 - Bloody Restish 0.1.0, release build with Blood 0.0.30 and Clang 19.1.7.
 - [Restish 2.3.0](https://github.com/rest-sh/restish/releases/tag/v2.3.0), Linux x86-64 release binary.
@@ -31,7 +35,7 @@ All times are in microseconds per invocation. Lower is faster.
 Use the two versions above and start in the repository root.
 
 ```sh
-blood build --release -o ./bloody-restish
+make
 mkdir -p build
 cd bench
 blood check
