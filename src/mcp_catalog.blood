@@ -3,6 +3,7 @@ namespace bloody_restish
 // Expose named, read-only operations from one connection. Neither the origin,
 // HTTP method nor request headers can be supplied by a tool caller.
 priv struct McpPlan {
+    command: str = "",
     path_keys: Vec<str> = [],
     types: Map<str, str> = Map.new(),
     required: Vec<str> = [],
@@ -48,9 +49,12 @@ priv fn mcp_catalog(spec: str, mut plans: Map<str, McpPlan>) -> mcp.Catalog fail
         for method in ["get", "head"] {
             let .Some(op) = entry.value.get(method) else { continue }
             if doc_flag(op, "x-mcp-ignore") || doc_flag(op, "x-cli-ignore") { continue }
-            let name = doc_text(op, "operationId")
-            let .Some(command) = commands.lookup(command_name(name)) else { continue }
-            let plan = McpPlan {}
+            let key = openapi_name(op, method, path)
+            let id = doc_text(op, "operationId")
+            let name = if id.is_empty() { key.clone() } else { id.clone() }
+            let .Some(command) = commands.primary.lookup(key) else { continue }
+            if plans.contains(name) { fail invalid }
+            let plan = McpPlan { command: key.clone() }
             let parts = path.split("{")
             for i in 1..parts.len() {
                 let key = parts[i].split_once("}") catch { NotFound {} => fail invalid }

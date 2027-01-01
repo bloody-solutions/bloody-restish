@@ -1,0 +1,76 @@
+namespace bloody_restish
+
+priv fn apply_request_hook(mut req: http.ClientRequest, opts: Options, name: str, kind: str)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let entry = verified_plugin(name, kind)?
+    let input = hook_input(req, opts, entry.policy, kind == "auth")?
+    let msg = hook_call(entry, kind, input)?
+    if msg.get_text("request") is .Some(update) && !(update is .Null) {
+        hook_update(mut req.headers, update, true, req.url.starts_with("https://"))?
+    }
+}
+
+fn plugin_before(mut req: http.ClientRequest, opts: Options)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !opts.auth_env.is_empty() && opts.auth_plugin.is_empty() {
+        fail Problem { message: "--auth-param-env requires --auth-plugin" }
+    }
+    if opts.middleware.is_empty() && opts.auth_plugin.is_empty() { return }
+    if !req.headers.contains("Content-Type") && req.body.default_content_type() is .Some(mime) {
+        req.headers.set("Content-Type", mime) catch { _ => fail Problem { message: "Invalid request content type" } }
+    }
+    if !opts.auth_plugin.is_empty() {
+        if !req.url.starts_with("https://") { fail Problem { message: "Auth plugins require HTTPS" } }
+        apply_request_hook(mut req, opts, opts.auth_plugin, "auth")?
+    }
+    for name in opts.middleware {
+        let entry = read_plugin(name)?
+        if entry.hooks.contains("response-middleware") {
+            if opts.stream { fail Problem { message: "Response middleware requires buffered output" } }
+            let _ = plugin_path(name, "response-middleware")?
+        } else if !entry.hooks.contains("request-middleware") {
+            fail Problem { message: "Plugin '$name' does not declare middleware" }
+        }
+        if entry.hooks.contains("request-middleware") {
+            apply_request_hook(mut req, opts, name, "request-middleware")?
+        }
+    }
+}
+
+priv fn apply_response_hook(mut resp: http.ClientResponse, update: cbor.Value) fails { Problem } {
+    hook_update(mut resp.headers, update, false, false)?
+    if update.get_text("body") is .Some(body) && !(body is .Null) {
+        resp.headers.remove("Content-Length")
+        resp.headers.remove("Content-Encoding")
+        if body is .Bytes { v } { resp.body = v.clone() }
+        else {
+            resp.body = std.bytes.of_str(csv_json(body)?.encode())
+            if update.get_text("headers").is_none() || is_cbor(media_type(resp)) {
+                resp.headers.set("Content-Type", "application/json") catch { _ => fail Problem { message: "Invalid content type" } }
+            }
+        }
+    }
+}
+
+// One same-origin read per explicit hook. Never let a response replay a
+// mutating request or forward its credentials to a different origin.
+fn plugin_after(req: http.ClientRequest, mut resp: http.ClientResponse, opts: Options) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, http.Client, std.sys.Stdio, std.sys.Clock }
+    fails { Problem, std.sys.IoError } {
+    if opts.middleware.is_empty() { return false }
+    let current = req.clone()
+    for name in opts.middleware {
+        if !read_plugin(name)?.hooks.contains("response-middleware") { continue }
+        let entry = verified_plugin(name, "response-middleware")?
+        let input = hook_response(current, resp, entry.policy)?
+        let msg = hook_call(entry, "response-middleware", input)?
+        if msg.get_text("drop") == .Some(.Bool { v: true }) { return true }
+        if msg.get_text("follow") is .Some(follow) && !(follow is .Null) {
+            current = hook_follow(current, follow)?
+            resp = fetch_request(current, opts)?
+        } else if msg.get_text("response") is .Some(update) && !(update is .Null) {
+            apply_response_hook(mut resp, update)?
+        }
+    }
+    false
+}

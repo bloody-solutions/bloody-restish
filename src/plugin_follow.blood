@@ -1,0 +1,21 @@
+namespace bloody_restish
+
+priv fn hook_follow(req: http.ClientRequest, follow: cbor.Value) -> http.ClientRequest fails { Problem } {
+    let bad = Problem { message: "Middleware may only follow a same-origin GET or HEAD without a body" }
+    let method = plugin_field(follow, "method")
+    if !(method is "" | "GET" | "HEAD") || follow.get_text("body").is_some() { fail bad }
+    let uri = plugin_field(follow, "uri")
+    if uri.is_empty() { fail bad }
+    let base = std.url.parse(req.url) catch { _ => fail bad }
+    let next = base.resolve(uri) catch { _ => fail bad }
+    if !next.userinfo.is_empty() || next.fragment.is_some() || next.origin() != base.origin() { fail bad }
+    let out = req.clone()
+    out.url = next.href()
+    out.method = if method == "HEAD" { .Head } else { .Get }
+    out.body = .Empty
+    for key in ["Content-Length", "Content-Type", "Content-Encoding", "Content-Digest", "If-Match", "If-None-Match"] {
+        out.headers.remove(key)
+    }
+    hook_update(mut out.headers, follow, true, out.url.starts_with("https://"))?
+    out
+}

@@ -1,0 +1,41 @@
+namespace bloody_restish
+
+test "named authentication binds only variable names and rejects changed destinations" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Fs.make_dir_all(directory()?)?
+        let spec = r#"{"components":{"securitySchemes":{"Key":{"type":"apiKey","in":"header","name":"X-Api-Key"},"User":{"type":"http","scheme":"bearer"}}}}"#
+        let record = Connection { base: "https://shop.test", spec }
+        std.sys.Fs.write_atomic(file_for("shop")?, std.json.encode(record))?
+        std.sys.Env.Test.set("SHOP_KEY", "fixture-key")
+        std.sys.Env.Test.set("SHOP_TOKEN", "fixture-token")
+        assert auth_command(parse(["api", "auth", "add", "shop", "Key", "--token-env", "SHOP_KEY"])?)? == 0
+        assert auth_command(parse(["api", "auth", "add", "shop", "User", "--token-env", "SHOP_TOKEN"])?)? == 0
+        let config = read_text(auth_path("shop")?)?
+        assert !config.contains("fixture-")
+        assert auth_command(parse(["api", "auth", "inspect", "shop"])?)? == 0
+        let state = std.sys.Stdio.Capture.stdout_text()?
+        assert state.contains("SHOP_KEY  set") && !state.contains("fixture-")
+        let opts = parse(["shop", "items", "--rsh-auth", "User+Key"])?
+        assert auth_rejected(record, "https://other.test", mut opts)
+        auth_apply(record, record.base, mut opts)?
+        let req = request(.Get, record.base, opts, .Empty)?
+        assert req.headers.get("Authorization") == .Some("Bearer fixture-token")
+        assert req.headers.get("X-Api-Key") == .Some("fixture-key")
+        assert auth_command(parse(["api", "auth", "remove", "shop", "User"])?)? == 0
+        let removed = parse(["shop", "items", "--rsh-auth", "User"])?
+        assert auth_rejected(record, record.base, mut removed)
+    }
+}
+
+test "security schemes cannot declare variables or select arbitrary header targets" {
+    let bad = r#"{"components":{"securitySchemes":{"Key":{"type":"apiKey","in":"header","name":"Host"}}}}"#
+    assert (try auth_scheme(Connection { spec: bad.clone(), base: "" }, "Key", "https://shop.test", "SHOP_KEY")).is_err()
+    assert (try auth_scheme(Connection { spec: bad.clone(), base: "" }, "Key", "http://shop.test", "SHOP_KEY")).is_err()
+    assert (try auth_scheme(Connection { spec: bad.clone(), base: "" }, "Key", "https://shop.test", "")).is_err()
+}
+
+priv fn auth_rejected(api: Connection, base: str, mut opts: Options) -> bool needs { std.sys.Fs, std.sys.Env } {
+    auth_apply(api, base, mut opts) catch { Problem { .. } | std.sys.IoError { .. } => return true }
+    false
+}

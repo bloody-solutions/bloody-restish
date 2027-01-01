@@ -1,0 +1,53 @@
+namespace bloody_restish
+
+// Aliases participate in lookup only. Keep command listings and plugin
+// operation counts independent of the number of shortcuts in a document.
+priv struct OpenApiCommands {
+    primary: Map<str, Operation> = Map.new(),
+    aliases: Map<str, str> = Map.new(),
+}
+
+fn OpenApiCommands.len(c: OpenApiCommands) -> u64 { c.primary.len() }
+
+fn OpenApiCommands.keys_view(c: OpenApiCommands) -> [str] { c.primary.keys_view() }
+
+fn OpenApiCommands.lookup(c: OpenApiCommands, name: str) -> Option<Operation> {
+    if c.primary.lookup(name) is .Some(op) { return .Some(op) }
+    let .Some(target) = c.aliases.lookup(name) else { return .None }
+    c.primary.lookup(target)
+}
+
+// Extension names are literal, case-sensitive CLI words. Keep control bytes,
+// whitespace and option-like arguments out of generated commands.
+priv fn cli_word(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= 32 || c >= 127 { return false }
+    }
+    true
+}
+
+priv fn openapi_name(node: std.json.DocNode, method: str, path: str) -> str {
+    let custom = doc_text(node, "x-cli-name")
+    if cli_word(custom) { return custom }
+    let id = command_name(doc_text(node, "operationId"))
+    if !id.is_empty() { return id }
+    // Restish lowercases the entire method and path before replacing
+    // punctuation. Path parameters contribute their original names.
+    command_name(std.text.ascii_lower_str("$method$path"))
+}
+
+fn OpenApiCommands.add_aliases(mut c: OpenApiCommands, node: std.json.DocNode, name: str) {
+    let .Some(list) = node.get("x-cli-aliases") else { return }
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let alias = item.as_str() ?? ""
+        if !cli_word(alias) || c.aliases.contains(alias) || alias == name { continue }
+        c.aliases.insert(move alias, name.clone())
+    }
+}
+
+fn OpenApiCommands.for_each(c: OpenApiCommands, action: |str, Operation| -> ()) {
+    c.primary.for_each { name, op => action(name, op) }
+}

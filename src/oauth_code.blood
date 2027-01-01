@@ -1,0 +1,75 @@
+namespace bloody_restish
+
+// RFC 7636. The verifier is restricted to the token POST. Only its S256
+// challenge travels through the browser alongside the independent state.
+priv fn pkce_challenge(verifier: str) -> str {
+    std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+}
+
+priv fn pkce_redirect(host: str) -> str {
+    let encoded = ""
+    std.url.encode_form(mut encoded, "http://$host/callback")
+    encoded
+}
+
+priv struct PKCE { host: str, state: str, verifier: str }
+
+priv fn pkce_link(url: str, form: str, session: PKCE) -> str {
+    let query = "response_type=code&$form&redirect_uri=${pkce_redirect(session.host)}&state=${session.state}"
+    "$url?$query&code_challenge_method=S256&code_challenge=${pkce_challenge(session.verifier)}"
+}
+
+priv fn pkce_start(url: str, form: str, timeout: u64) -> (str, str, str)
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { Problem, std.sys.IoError } {
+    let bad = Problem { message: "Cannot initialise OAuth authorisation" }
+    let bytes = std.sys.Random.bytes(64) catch { _ => fail bad }
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    if bytes.len() != 64 { fail bad }
+    let verifier = std.enc.base64_str(bytes[0..32], .UrlNoPad)
+    let state = std.enc.base64_str(bytes[32..64], .UrlNoPad)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let host = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let session = PKCE { host, state, verifier }
+    let link = pkce_link(url, form, session)
+    std.sys.Stdio.eprintln("Visit ${std.text.escape_term_hazards(link)}")
+    let code = pkce_wait(listener, session.host, session.state, timeout)?
+    (session.host.clone(), code, session.verifier.clone())
+}
+
+service OAuthBrowser {
+    fn authorise(url: str, form: str, timeout: u64) -> (str, str, str) fails { Problem }
+}
+
+layer OAuthBrowser.Loopback: OAuthBrowser
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    fn authorise(url: str, form: str, timeout: u64) -> (str, str, str) fails { Problem } {
+        pkce_start(url, form, timeout) catch {
+            std.sys.IoError { .. } => fail Problem { message: "OAuth loopback listener failed" },
+            Problem { message } => fail Problem { message },
+        }
+    }
+}
+
+layer OAuthBrowser.Disabled: OAuthBrowser {
+    fn authorise(_url: str, _form: str, _timeout: u64) -> (str, str, str) fails { Problem } {
+        fail Problem { message: "Interactive OAuth unavailable" }
+    }
+}
+
+priv fn pkce_grant(opts: Options, endpoint: str, id: str, move form: str) -> http.ClientResponse
+    needs { http.Client, std.sys.Stdio, OAuthBrowser } fails { Problem } {
+    let raw = opts.oauth_authorize
+    if !raw.starts_with("https://") || raw.contains("?") {
+        fail Problem { message: "Use an HTTPS authorisation URL without a query string" }
+    }
+    let url = url_for(raw)?
+    let (host, code, verifier) = OAuthBrowser.authorise(url, form, opts.timeout_ms)?
+    let body = "grant_type=authorization_code&client_id=$id&redirect_uri=${pkce_redirect(host)}&code="
+    std.url.encode_form(mut body, code)
+    body.push("&code_verifier=$verifier")
+    let req = oauth_post(endpoint, move body, opts.timeout_ms)?
+    send(req, false) catch { _ => fail Problem { message: "OAuth code exchange failed" } }
+}

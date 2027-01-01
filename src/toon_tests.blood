@@ -1,0 +1,37 @@
+namespace bloody_restish
+
+test "TOON orders object fields and quotes keys" {
+    let v = std.json.Value.parse(r#"{"z":true,"a":"hello","x-y":[1,2],"c":{"m":1,"k":[]}}"#)?
+    assert toon(v)? == "a: hello\nc:\n  k: []\n  m: 1\n\"x-y\"[2]: 1,2\nz: true\n"
+    assert toon(std.json.Value.parse("{}")?)? == "\n"
+    assert toon(std.json.Value.parse("[]")?)? == "[]\n"
+}
+
+test "TOON primitive arrays preserve ambiguous text and escape controls" {
+    let v = std.json.Value.parse(r#"["a,b","01","-a","true",false,null,"a:b","é","a\nb","ok now","1e-2"]"#)?
+    assert toon(v)? == "[11]: \"a,b\",\"01\",\"-a\",\"true\",false,null,\"a:b\",é,\"a\\nb\",ok now,\"1e-2\"\n"
+    assert toon_text("x\u{00a0}") == "\"x\u{00a0}\""
+    assert toon_text("\u{000c}z") == "\"\\u000cz\""
+    assert toon_text("+1") == "+1"
+    assert toon_text("") == "\"\""
+}
+
+test "TOON numeric formatting matches decimal and exponent boundaries" {
+    let v = std.json.Value.parse("[1.0,1.1,-0.0,1e-7,1e-6,1e20,1e21]")?
+    assert toon(v)? == "[7]: 1,1.1,0,1e-07,0.000001,100000000000000000000,1e+21\n"
+}
+
+test "TOON tables realign reordered columns and quote field names" {
+    let v = std.json.Value.parse(r#"{"rows":[{"z":"a,b","a b":1},{"a b":null,"z":2}]}"#)?
+    assert toon(v)? == "rows[2]{\"a b\",z}:\n  1,\"a,b\"\n  null,2\n"
+}
+
+test "TOON mixed schemas and nested lists use dashes" {
+    let v = std.json.Value.parse(r#"[{"x":1},{"z":2},[["a","b"],[]],null,{}]"#)?
+    assert toon(v)? == "[5]:\n  - x: 1\n  - z: 2\n  - [2]:\n    - [2]: a,b\n    - [0]:\n  - null\n  -\n"
+}
+
+test "TOON distinguishes array fields from arrays inside a list" {
+    let v = std.json.Value.parse(r#"[{"a":[{"x":1}],"b":{}},[{"x":1}]]"#)?
+    assert toon(v)? == "[2]:\n  - a[1]{x}:\n      1\n    b:\n  - [1]:\n    - x: 1\n"
+}

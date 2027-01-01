@@ -1,0 +1,71 @@
+namespace bloody_restish
+
+// Discovery runs only during an explicit install. Resolve top-level names
+// from local records without executing any plugin or shadowing an API.
+priv fn command_owner(command: str, except: str = "") -> str
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let owner = ""
+    for name in plugin_names()? {
+        if name == except { continue }
+        let entry = read_plugin(name)?
+        for cmd in entry.commands {
+            if cmd.name != command { continue }
+            if !owner.is_empty() { fail Problem { message: "Duplicate plugin command '$command'" } }
+            owner = name.clone()
+        }
+    }
+    owner
+}
+
+// Respect '--' and leave command-specific flags, including -h, alone.
+priv fn split_plugin_args(args: Vec<str>, start: u64) -> Options
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let host = args.slice(0, start)
+    let words: Vec<str> = [args[start].clone()]
+    host.push(args[start].clone())
+    let i = start + 1
+    let flags = true
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--" { flags = false }
+        let key = arg[0..(arg.find("=") ?? arg.len())]
+        if flags && key.starts_with("--rsh-") {
+            host.push(arg.clone())
+            if arg.contains("=") || key is "--rsh-silent" | "--rsh-verbose" | "--rsh-ignore-status-code" |
+                "--rsh-no-cache" | "--rsh-no-paginate" | "--rsh-collect" | "--rsh-retry-unsafe" |
+                "--rsh-status" | "--rsh-headers" | "--rsh-no-browser" { continue }
+            if i == args.len() { fail Problem { message: "Missing value for $key" } }
+            host.push(args[i].clone())
+            i += 1
+        } else { words.push(arg.clone()) }
+    }
+    let opts = configured(host)?
+    opts.words = move words
+    opts
+}
+
+fn plugin_options(args: Vec<str>) -> Options
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let i: u64 = 0
+    while i < args.len() && args[i].starts_with("-") {
+        let a = args[i]
+        i += 1
+        if a.contains("=") || a is "-S" | "-v" | "-i" | "--include" | "--rsh-verbose" | "--rsh-silent" |
+            "--cache" | "--rsh-no-cache" | "--rsh-headers" | "--rsh-status" | "--rsh-no-paginate" |
+            "--rsh-ignore-status-code" | "--rsh-retry-unsafe" | "--rsh-collect" | "--rsh-no-browser" { continue }
+        if !(a is "-o" | "-p" | "-t" | "-f" | "--output" | "--timeout" | "--filter") && !a.starts_with("--rsh-") {
+            return configured(args)?
+        }
+        i += 1
+    }
+    if i < args.len() && valid_name(args[i]) && (try directory()).is_ok() && !std.sys.Fs.exists(file_for(args[i])?)? {
+        let name = command_owner(args[i])?
+        if !name.is_empty() {
+            let opts = split_plugin_args(args, i)?
+            opts.plugin_id = move name
+            return opts
+        }
+    }
+    configured(args)?
+}

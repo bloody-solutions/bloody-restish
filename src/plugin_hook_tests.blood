@@ -1,0 +1,77 @@
+namespace bloody_restish
+
+priv fn hook_test_data(text: str) -> cbor.Value fails { Problem } {
+    let bad = Problem { message: "Invalid fixture" }
+    let data = std.json.Value.parse(text) catch { _ => fail bad }
+    cbor.decode(cbor_encode(data)?) catch { _ => fail bad }
+}
+
+test "middleware sends a digest but hides credentials, query and body by default" {
+    provide { std.sys.Env.Test } {
+        let req = request(.Post, "https://example.test/items?key=private", Options {
+            headers: ["Authorization: Bearer private", "Cookie: private", "X-Api-Key: private"]
+        }, .Text { data: "abc" })?
+        let input = hook_input(req, Options {}, HookPolicy {}, false)?
+        let msg = cbor.decode(input)?
+        assert plugin_field(msg, "type") == "request-middleware"
+        let shape = msg.get_text("request") ?? .Null
+        assert shape.get_text("body").is_none()
+        assert plugin_field(shape, "body_sha256") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let text = csv_json(shape)?.encode()
+        assert text.contains("<redacted>") && !text.contains("private")
+        let m = hook_test_data(r#"{"required_features":["request.final_body"]}"#)?
+        let raw = hook_input(req, Options {}, hook_policy(m)?, false)?
+        let exposed = cbor.decode(raw)?.get_text("request") ?? .Null
+        assert exposed.get_text("body") == .Some(.Bytes { v: std.bytes.of_str("abc") })
+        assert !csv_json(exposed)?.encode().contains("private")
+    }
+}
+
+test "auth uses only selected environment parameters and honours API restrictions" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SHOP_TOKEN", "test-token")
+        let opt = parse(["shop", "check", "--auth-plugin", "probe", "--auth-param-env", "key=SHOP_TOKEN"])?
+        let req = request(.Get, "https://example.test", opt, .Empty)?
+        let rules = hook_policy(hook_test_data(r#"{"needs_auth_secrets":true,"auth_api_names":["shop"]}"#)?)?
+        let msg = cbor.decode(hook_input(req, opt, rules, true)?)?
+        assert plugin_field(msg, "api") == "shop" && plugin_field(msg, "profile") == "default"
+        assert plugin_field(msg.get_text("params") ?? .Null, "key") == "test-token"
+        assert (try hook_input(req, opt, HookPolicy {}, true)).is_err()
+        assert (try hook_input(req, Options { words: ["books"] }, rules, true)).is_err()
+    }
+}
+
+test "request hook updates cannot alter the URL or inject reserved or invalid headers" {
+    let req = request(.Get, "https://example.test", Options { headers: ["X-Remove: 1", "X-Set: 2"] }, .Empty)?
+    let valid = hook_test_data(r#"{"headers":{"X-Remove":null,"X-Set":["a","b"]},"uri":"https://other.test"}"#)?
+    hook_update(mut req.headers, valid, true, true)?
+    assert !req.headers.contains("X-Remove") && req.headers.get_all("X-Set") == ["a", "b"]
+    assert !req.url.contains("other.test")
+    for raw in [
+        r#"{"headers":{"Host":"other.test"}}"#,
+        r#"{"headers":{"X-Value":"a\r\nUnexpected: 1"}}"#,
+        r#"{"headers":{"Authorization":"cleartext"}}"#,
+        r#"{"headers":{"A":"1","a":"2"}}"#,
+    ] {
+        let update = hook_test_data(raw)?
+        assert (try hook_update(mut req.headers, update, true, false)).is_err()
+    }
+}
+
+test "response middleware redacts cookies, replaces body and limits follow requests" {
+    let req = request(.Get, "https://example.test/a", Options {}, .Empty)?
+    let resp = http.ClientResponse { status: 201, body: std.bytes.of_str(r#"{"title":"Tea"}"#) }
+    resp.headers.set("Set-Cookie", "session=private")?
+    resp.headers.set("Content-Length", "15")?
+    let msg = cbor.decode(hook_response(req, resp, HookPolicy {})?)?
+    assert !csv_json(msg)?.encode().contains("private")
+    let update = hook_test_data(r#"{"response":{"body":{"title":"Coffee"},"headers":{"X-Flag":"yes"}}}"#)?
+    apply_response_hook(mut resp, update.get_text("response") ?? .Null)?
+    assert resp.header("X-Flag") == .Some("yes") && !resp.headers.contains("Content-Length")
+    assert select_value(resp, "body.title")?.as_str() == .Some("Coffee")
+    let follow = hook_follow(req, hook_test_data(r#"{"uri":"/b"}"#)?)?
+    assert follow.url == "https://example.test/b" && follow.method is .Get
+    let cross = hook_test_data(r#"{"uri":"https://another.test"}"#)?
+    let replay = hook_test_data(r#"{"uri":"/b","method":"POST"}"#)?
+    assert (try hook_follow(req, cross)).is_err() && (try hook_follow(req, replay)).is_err()
+}

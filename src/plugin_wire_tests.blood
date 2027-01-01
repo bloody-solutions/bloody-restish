@@ -1,0 +1,96 @@
+namespace bloody_restish
+
+test "command protocol handles fragmented and concatenated messages" {
+    let reader = command_reader()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(command_init(["greet", "--who", "Zoë"]))
+    let end = bytes.len() - 2
+    bytes.push_bytes(plugin_failure("prompt", "p", "No terminal"))
+    reader.pending.push_bytes(bytes.view_range(0, end))
+    reader.scanner.push(reader.pending.view_of())?
+    assert command_item(mut reader)?.is_none()
+    reader.pending.push_bytes(bytes.view_range(end, bytes.len()))
+    reader.scanner.push(bytes.view_range(end, bytes.len()))?
+    let first = command_item(mut reader)? ?? .Null
+    assert plugin_field(first, "command") == "greet" && plugin_field(first, "type") == "init"
+    let second = command_item(mut reader)? ?? .Null
+    assert plugin_field(second, "request_id") == "p" && plugin_field(second, "type") == "prompt-response"
+    assert command_item(mut reader)?.is_none() && reader.pending.is_empty()
+}
+
+test "command outputs separate diagnostics and validate status and exit codes" {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        let data = std.json.Value.parse(r#"{"status":201,"body":{"title":"Tea"},"text":"Hi","exit_code":7}"#)?
+        let msg = cbor.decode(cbor_encode(data)?)?
+        command_output(msg, "response", Options { filter: "body.title" })?
+        command_output(msg, "warn", Options {})?
+        assert std.sys.Stdio.Capture.stdout_text()? == "Tea\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "warning: Hi\n"
+        assert plugin_done(msg)? == 7
+        let invalid = cbor.decode(cbor_encode(std.json.Value.parse(r#"{"status":700,"exit_code":256}"#)?)?)?
+        assert (try plugin_done(invalid)).is_err()
+        assert (try plugin_response(invalid)).is_err()
+        let reply = cbor.decode(plugin_prompt(msg, "prompt", "a")?)?
+        assert !plugin_field(reply, "error").is_empty()
+    }
+}
+
+test "loader sends source metadata and raw bytes, rejecting malformed output" {
+    let local = loader_input("raw", "file.yaml", "")
+    let msg = cbor.decode(local)?
+    assert plugin_field(msg, "type") == "loader" && plugin_field(msg, "local_path") == "file.yaml"
+    assert plugin_field(msg, "content_type") == "application/yaml"
+    assert loader_output(local)? == "raw"
+    let remote = cbor.decode(loader_input("raw", "", "https://example.test"))?
+    assert plugin_field(remote, "source_url") == "https://example.test/openapi.json"
+    assert (try loader_output(command_init(["test"]))).is_err()
+}
+
+test "API catalogue and config replies retain the request id" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Fs.make_dir_all(directory()?)?
+        let spec = r#"{"openapi":"3.1.0","paths":{"/test":{"get":{"operationId":"check"}}}}"#
+        let record = Connection { base: "https://example.test", spec: move spec }
+        std.sys.Fs.write_atomic(file_for("shop")?, std.json.encode(record))?
+        let msg = cbor.decode(cbor_encode(std.json.Value.parse(r#"{"api":"shop","name":"shop"}"#)?)?)?
+        for kind in ["api-spec", "config-read", "list-apis", "list-profiles"] {
+            let reply = cbor.decode(plugin_config(msg, kind, "abc", "")?)?
+            assert plugin_field(reply, "request_id") == "abc" && plugin_field(reply, "type") == "$kind-response"
+            if kind == "config-read" { assert plugin_field(reply, "base_url") == "https://example.test" }
+            if kind == "api-spec" { assert plugin_field(reply, "profile") == "default" }
+        }
+    }
+}
+
+test "API operation details preserve wire names and overridden parameters" {
+    let spec = r#"{"openapi":"3.1.0","paths":{"/test":{
+        "parameters":[{"in":"query","name":"id","schema":{"type":"number"}}],
+        "post":{"operationId":"addTest","summary":"Hello","deprecated":true,
+            "parameters":[{"in":"query","name":"id","schema":{"type":"string"}}],
+            "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object"}}}}}
+    }}}"#
+    let e = cbor.Encoder.new()
+    e.map(1)
+    plugin_operations(mut e, spec)?
+    let m = cbor.decode(e.finish())?
+    let .Some(.Array { items }) = m.get_text("operations") else { fail Problem { message: "No operations" } }
+    let op = items[0]
+    assert plugin_field(op, "id") == "addTest" && plugin_field(op, "summary") == "Hello"
+    assert plugin_field(op, "request_media_type") == "application/json"
+    assert op.get_text("body_required") == .Some(.Bool { v: true })
+    let .Some(.Array { items: params }) = op.get_text("parameters") else { fail Problem { message: "No parameters" } }
+    assert params.len() == 1 && plugin_field(params[0], "type") == "string"
+}
+
+test "hidden prompts require a real terminal and never fall back to echoing input" {
+    provide { std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        let hidden = hook_test_data(r#"{"hidden":true,"message":"Token"}"#)?
+        let msg = cbor.decode(plugin_prompt(hidden, "prompt", "p")?)?
+        assert !plugin_field(msg, "error").is_empty() && msg.get_text("value").is_none()
+        let next = cbor.decode(plugin_prompt(.Null, "confirm", "q")?)?
+        assert next.get_text("value") == .Some(.Bool { v: true })
+    }
+}

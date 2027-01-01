@@ -14,6 +14,9 @@ fn parse(args: Vec<str>, defaults: Options = Options {}) -> Options fails { Prob
         match arg {
             "--" => { flags = false; continue },
             "--version" => { opts.version = true; continue },
+            "--rsh-no-browser" => { continue },
+            "--no-completion" => { opts.no_completion = true; continue },
+            "--no-descriptions" => { opts.no_descriptions = true; continue },
             "-h" | "--help" | "--help-all" => { opts.help = true; continue },
             "--rsh-no-paginate" => { opts.no_paginate = true; continue },
             "--rsh-collect" => { opts.collect = true; continue },

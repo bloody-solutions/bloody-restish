@@ -1,0 +1,80 @@
+namespace bloody_restish
+
+// Finite stdin is framed separately. Prompts never consume piped input.
+priv fn plugin_stdin(mut child: std.sys.PipeChild)
+    needs { std.sys.Stdio, std.sys.Process } fails { Problem, std.sys.IoError } {
+    if std.sys.Stdio.is_tty(0) { fail Problem { message: "This command requires piped stdin" } }
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in_max(mut bytes, 32768)? > 0 {
+        let e = cbor.Encoder.new()
+        e.map(2)
+        e.text("type"); e.text("stdin-data")
+        e.text("data"); e.bytes(bytes.view_of())
+        child.write_all(e.finish())?
+        bytes.clear()
+    }
+    let end = cbor.Encoder.new()
+    end.map(1)
+    end.text("type"); end.text("stdin-close")
+    child.write_all(end.finish())?
+}
+
+priv fn command_loop(mut child: std.sys.PipeChild, opts: Options, passthrough: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Tty }
+    fails { Problem, std.sys.IoError } {
+    child.write_all(command_init(opts.words))?
+    if passthrough { plugin_stdin(mut child)? }
+    let reader = command_reader()
+    loop {
+        let msg = command_read(mut reader, mut child)?
+        let kind = plugin_field(msg, "type")
+        let id = plugin_field(msg, "request_id")
+        if kind == "done" { return plugin_done(msg)? }
+        if kind is "response" | "stdout-data" | "stderr-data" | "warn" | "progress" | "spinner" | "log" {
+            command_output(msg, kind, opts)?
+            continue
+        }
+        let reply = if kind == "http-request" {
+            plugin_http(msg, opts, id) catch { Problem { .. } | std.sys.IoError { .. } => plugin_failure("http", id, "Delegated request failed") }
+        } else if kind is "prompt" | "confirm" {
+            plugin_prompt(msg, kind, id)?
+        } else if kind is "api-spec" | "list-apis" | "list-profiles" | "config-read" {
+            plugin_config(msg, kind, id, opts.profile) catch { Problem { .. } | std.sys.IoError { .. } => plugin_failure(kind, id, "Could not read the API or profile") }
+        } else { fail Problem { message: "Unknown command message '$kind'" } }
+        defer { reply.zeroize() }
+        child.write_all(reply)?
+    }
+}
+
+fn run_plugin_command(opts: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Tty }
+    fails { Problem, std.sys.IoError } {
+    let entry = verified_plugin(opts.plugin_id, "command")?
+    for decl in entry.commands {
+        if decl.name != opts.words[0] { continue }
+        let cmd = std.sys.command(entry.path)
+        std.sys.timeout(mut cmd, 300_000_000_000)
+        cmd.stderr = .Inherit
+        std.sys.arg(mut cmd, "--rsh-color=false")
+        std.sys.arg(mut cmd, "--rsh-stdout-tty=${std.sys.Stdio.is_tty(1)}")
+        std.sys.arg(mut cmd, "--rsh-stderr-tty=${std.sys.Stdio.is_tty(2)}")
+        for i in 1..opts.words.len() { std.sys.arg(mut cmd, opts.words[i]) }
+        let child = std.sys.spawn_stdin(cmd)?
+        let code = command_loop(mut child, opts, decl.passthrough) catch {
+            err => { child.abort(); fail err }
+        }
+        let exit = child.close_exit()?
+        if exit != (.Code { code: 0 }) { std.sys.Stdio.eprintln("warning: command exited with $exit after done") }
+        return code
+    }
+    fail Problem { message: "Plugin command registration changed" }
+}
+
+
+// Only command plugins need terminal mode controls for no-echo prompts.
+fn execute_cli(opts: Options) -> u8
+    needs { OAuthBrowser, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Tty }
+    fails { Problem, std.sys.IoError } {
+    if !opts.plugin_id.is_empty() { return run_plugin_command(opts)? }
+    execute(opts)?
+}

@@ -11,8 +11,8 @@ priv fn pet_spec() -> str {
     }}"#
 }
 
-test "lists only named HTTP operations in document order" {
-    assert operations(pet_spec())? == "  create-pet  POST /pets\n  get-pet-photo  GET /pets/{id}/photos/{index}.jpg\n"
+test "lists named and generated HTTP operations in document order" {
+    assert operations(pet_spec())? == "  create-pet  POST /pets\n  get-pets  GET /pets\n  get-pet-photo  GET /pets/{id}/photos/{index}.jpg\n"
     assert command_name("listHTTP2Servers") == "list-http2-servers"
     assert command_name("HTTPServer.list_all") == "http-server-list-all"
 }
@@ -61,4 +61,36 @@ test "named operations accept declared query flags and shorthand body fields" {
     let invalid = parse(["shop", "patch-item", "abc", "--typo", "1"])?
     assert (try named_operation(spec, mut invalid, mut fields)).is_err()
     assert (try parse(["get", "example.test", "--typo", "1"])).is_err()
+}
+
+test "missing operation IDs use the lowercased method and path, including parameters" {
+    let spec = r#"{"openapi":"3.1.0","paths":{
+        "/":{"get":{}},
+        "/v1/list_owners/{owner_id}/hasPet":{"get":{"summary":"Ignored for naming"}},
+        "/pets/{petId}":{"patch":{"operationId":""},"delete":{"x-cli-ignore":true}}
+    }}"#
+    assert resolve(spec, "get", [])?.path == "/"
+    assert resolve(spec, "get-v1-list-owners-owner-id-haspet", ["1"])?.path == "/v1/list_owners/1/hasPet"
+    assert resolve(spec, "patch-pets-petid", ["a/b"])?.path == "/pets/a%2Fb"
+    assert (try resolve(spec, "delete-pets-petid", ["1"])).is_err()
+}
+
+test "literal CLI names and aliases resolve without duplicate plugin entries" {
+    let spec = r#"{"openapi":"3.0.0","paths":{
+        "/pets":{"get":{"operationId":"listPets","x-cli-name":"My.Pets","x-cli-aliases":["showIt","ls","post-pets","ls"]},
+                 "post":{"x-cli-aliases":["new"]}},
+        "/hidden":{"get":{"x-cli-ignore":true,"x-cli-name":"My.Pets","x-cli-aliases":["hidden"]}}
+    }}"#
+    assert operations(spec)? == "  My.Pets  GET /pets\n  post-pets  POST /pets\n"
+    let commands = catalogue(spec)?
+    assert commands.len() == 2 && commands.keys_view().len == 2
+    let e = cbor.Encoder.new()
+    e.map(1)
+    plugin_operations(mut e, spec)?
+    let decoded = cbor.decode(e.finish())?
+    let .Some(.Array { items }) = decoded.get_text("operations") else { fail Problem { message: "No operations" } }
+    assert items.len() == 2
+    for alias in ["My.Pets", "showIt", "ls"] { assert resolve(spec, alias, [])?.method == "GET" }
+    for alias in ["post-pets", "new"] { assert resolve(spec, alias, [])?.method == "POST" }
+    for missing in ["list-pets", "show-it", "hidden"] { assert (try resolve(spec, missing, [])).is_err() }
 }

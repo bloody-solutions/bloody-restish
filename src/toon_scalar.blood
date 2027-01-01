@@ -1,0 +1,95 @@
+namespace bloody_restish
+
+// Numeric-looking text, including leading zeroes, must stay a string.
+priv fn toon_numeric(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    if i == 0 { return false }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let first = i
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+        if i == first { return false }
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        if i == s.len() { return false }
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    }
+    i == s.len()
+}
+
+priv fn toon_quote(s: str) -> str {
+    let out = "\""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push(s[start..i])
+        if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else { out.push("\\u00${std.enc.hex_str([c])}") }
+        start = i + 1
+    }
+    out.push(s[start..s.len()])
+    out.push("\"")
+    out
+}
+
+priv fn toon_key(s: str) -> str {
+    if s.is_empty() { return toon_quote(s) }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alpha(b) || b == '_' { continue }
+        if i == 0 || !(std.text.is_ascii_digit(b) || b == '.') { return toon_quote(s) }
+    }
+    s.clone()
+}
+
+priv fn toon_outer_space(s: str) -> bool {
+    if s.is_empty() { return false }
+    if std.text.is_whitespace(std.text.decode_char(s, 0).c) { return true }
+    let last = s.len() - 1
+    while last > 0 && !s.is_char_boundary(last) { last -= 1 }
+    std.text.is_whitespace(std.text.decode_char(s, last).c)
+}
+
+priv fn toon_text(s: str) -> str {
+    if (s is "" | "true" | "false" | "null") || s.starts_with("-") || toon_outer_space(s) || toon_numeric(s) {
+        return toon_quote(s)
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || (c is ',' | ':' | '[' | ']' | '{' | '}' | '"' | '\\') { return toon_quote(s) }
+    }
+    s.clone()
+}
+
+// Restish emits decimal notation from 1e-6 to just below 1e21.
+priv fn toon_number(n: f64) -> str {
+    if n == 0.0 { return "0" }
+    if n < 0.0 { return "-${toon_number(-n)}" }
+    let text = std.json.encode(n)
+    if text.ends_with(".0") { return text[0..text.len()-2].clone() }
+    let .Ok(e) = try text.find("e") else { return text }
+    let exponent = text[e+1..text.len()].clone()
+    let digits = text[0..e].clone().replace(".", "")
+    if exponent == "-6" { return "0.00000$digits" }
+    if exponent.starts_with("-") && exponent.len() == 2 { return "${text[0..e]}e-0${exponent[1..2]}" }
+    if exponent.starts_with("+") && n < 1e21 {
+        let parsed: Option<u64> = try std.num.parse_u64(exponent[1..exponent.len()])
+        let .Some(places) = parsed else { return text }
+        if places + 1 >= digits.len() { return "$digits${std.text.repeat("0", places+1-digits.len())}" }
+    }
+    text
+}
+
+priv fn toon_scalar(v: std.json.Value) -> str {
+    if v is .Str { value } { return toon_text(value) }
+    if v.as_f64() is .Some(n) { return toon_number(n) }
+    v.encode()
+}

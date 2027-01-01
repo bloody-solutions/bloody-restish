@@ -1,0 +1,87 @@
+namespace bloody_restish
+
+// Ignore unrelated browser requests. Only an unambiguous callback matching
+// both our loopback authority and our single-use state can complete this flow.
+priv enum OAuthCallback { Ignore, Denied, Code(str) }
+
+priv fn pkce_parse(raw: std.bytes.Bytes, host: str, state: str) -> OAuthCallback {
+    let .Ok(head) = try http.parse_head(raw.view_of(), raw.len()) else { return .Ignore }
+    if !(head.method is .Get) || head.content_length != 0 || head.chunked || head.authority.len != 0 ||
+        http.path(raw.view_of(), head) != "/callback" { return .Ignore }
+    let .Ok(span) = try http.header(raw.view_of(), head, "Host") else { return .Ignore }
+    if !std.bytes.eq(raw.view_span(span), host) { return .Ignore }
+    let query = http.query_text(raw.view_of(), head)
+    let found = false
+    let denied = false
+    let code = ""
+    let at: u64 = 0
+    while at < query.len() {
+        let next: Option<std.url.Param> = try std.url.next_param(query, mut at)
+        let .Some(param) = next else { return .Ignore }
+        match param.key {
+            "state" => {
+                if found || !std.crypto.ct_eq(param.value, state) { return .Ignore }
+                found = true
+            },
+            "code" => {
+                if !code.is_empty() || param.value.is_empty() || denied { return .Ignore }
+                code = param.value.clone()
+            },
+            "error" => {
+                if denied || !code.is_empty() { return .Ignore }
+                denied = true
+            },
+            _ => (),
+        }
+    }
+    if !found { return .Ignore }
+    if denied { return .Denied }
+    if code.is_empty() { return .Ignore }
+    .Code(move code)
+}
+
+priv fn pkce_readable(fd: std.os.Fd, deadline: u64) -> bool
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let now = std.sys.Clock.now()
+    now < deadline && std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? > 0
+}
+
+priv fn pkce_receive(fd: std.os.Fd, host: str, state: str, deadline: u64) -> OAuthCallback
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    defer raw.zeroize()
+    let last: u64 = 0
+    while raw.len() < 16_384 && pkce_readable(fd, deadline)? {
+        if std.sys.Net.recv_upto(fd, mut raw, 16_384 - raw.len())? == 0 { break }
+        let .Ok(end) = try http.scan_head(raw.view_of(), mut last) else { continue }
+        if end != raw.len() { break }
+        return pkce_parse(raw, host, state)
+    }
+    .Ignore
+}
+
+priv fn pkce_wait(listener: std.os.Fd, host: str, state: str, timeout: u64) -> str
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Problem, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + timeout * 1_000_000
+    for _ in 0..32 {
+        if !pkce_readable(listener, deadline)? { break }
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let limit = std.num.min(deadline, std.sys.Clock.now() + 3_000_000_000)
+        let result = pkce_receive(fd, host, state, limit) catch { std.sys.IoError { .. } => continue }
+        let status = if result is .Ignore { "400 Bad Request" } else { "200 OK" }
+        let reply = "HTTP/1.1 $status\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nReturn to the terminal."
+        // A browser closing the tab cannot invalidate a callback already received.
+        if (try std.sys.Net.send(fd, reply)).is_err() && result is .Ignore { continue }
+        match result {
+            .Ignore => continue,
+            .Denied => fail Problem { message: "OAuth authorisation denied" },
+            .Code(value) => return value.clone(),
+        }
+    }
+    fail Problem { message: "OAuth authorisation timed out or received too many requests" }
+}

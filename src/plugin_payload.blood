@@ -1,0 +1,58 @@
+namespace bloody_restish
+
+priv fn hook_body(mut e: cbor.Encoder, data: [u8], full: bool) {
+    e.text("body_sha256"); e.text(std.enc.hex_str(std.crypto.sha256(data)))
+    if full { e.text("body"); e.bytes(data) }
+}
+
+priv fn hook_request(mut e: cbor.Encoder, req: http.ClientRequest, policy: HookPolicy) {
+    let full = policy.secrets || policy.final_body
+    let size: u64 = if req.body is .Empty { 3 } else if full { 5 } else { 4 }
+    e.text("request"); e.map(size)
+    e.text("method"); e.text(http.method_name(req.method))
+    e.text("uri")
+    if !policy.secrets && (try req.url.find("?")) is .Ok(i) {
+        e.text("${req.url[0..i]}?<redacted>")
+    } else { e.text(req.url) }
+    hook_headers(mut e, req.headers, policy.secrets)
+    match req.body {
+        .Empty => (),
+        .Bytes { data } => hook_body(mut e, data, full),
+        .Json { data } | .Text { data } => hook_body(mut e, data, full),
+    }
+}
+
+priv fn hook_input(req: http.ClientRequest, opts: Options, policy: HookPolicy, auth: bool) -> Vec<u8>
+    needs { std.sys.Env } fails { Problem } {
+    let e = cbor.Encoder.new()
+    e.map(if auth { 5 } else { 2 })
+    e.text("type"); e.text(if auth { "auth" } else { "request-middleware" })
+    if auth { auth_fields(mut e, opts, policy)? }
+    hook_request(mut e, req, policy)
+    e.finish()
+}
+
+priv fn hook_response(req: http.ClientRequest, resp: http.ClientResponse, policy: HookPolicy) -> Vec<u8>
+    fails { Problem } {
+    let e = cbor.Encoder.new()
+    e.map(3)
+    e.text("type"); e.text("response-middleware")
+    hook_request(mut e, req, policy)
+    e.text("response"); e.map(3)
+    e.text("status"); e.u64(resp.status.to_u64())
+    hook_headers(mut e, resp.headers, policy.secrets)
+    e.text("body")
+    if resp.body.is_empty() { e.null() }
+    else if (try response_value(resp)) is .Ok(value) { cbor_item(mut e, value)? }
+    else { e.bytes(resp.bytes()) }
+    e.finish()
+}
+
+priv fn hook_call(entry: Formatter, kind: str, data: [u8]) -> cbor.Value
+    needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let bad = Problem { message: "Invalid $kind response" }
+    let raw = run_plugin(entry.path, "", data, hook_timeout(entry, kind))?
+    let msg = cbor.decode_with(raw, cbor_limits()) catch { _ => fail bad }
+    if !(msg is .Map { .. }) || msg.get_text("error").is_some() { fail bad }
+    msg
+}

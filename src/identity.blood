@@ -1,0 +1,49 @@
+namespace bloody_restish
+
+fn client_identity(opts: Options) -> bool {
+    !opts.client_cert.is_empty() || !opts.client_key.is_empty() ||
+    !opts.tls_signer.is_empty() || !opts.signer_params.is_empty()
+}
+
+fn validate_context(opts: Options) fails { Problem } {
+    let first = if opts.words.is_empty() { "" } else { opts.words[0] }
+    if (opts.no_completion || opts.no_descriptions) && first != "shell" { fail Problem { message: "Use shell-specific options with shell" } }
+    if opts.warn_days != 0 && first != "cert" { fail Problem { message: "--warn-days requires cert" } }
+    if !opts.loader.is_empty() && first != "api" { fail Problem { message: "--loader requires api connect or sync" } }
+    let hooks = !opts.auth_plugin.is_empty() || !opts.middleware.is_empty() || !opts.auth_env.is_empty()
+    if !client_identity(opts) && !hooks { return }
+    if !opts.plugin_id.is_empty() || first is "" | "bulk" | "edit" | "config" | "shell" | "cache" | "api" |
+        "mcp" | "diff" | "plugin" | "doctor" | "links" | "help" | "version" || (first == "cert" && hooks) {
+        fail Problem { message: "Use authentication options with a request" }
+    }
+    if opts.cache { fail Problem { message: "Caching unavailable with client certificates or plugin hooks" } }
+    if !client_identity(opts) { return }
+    if !opts.oauth_authorize.is_empty() || !opts.oauth_url.is_empty() || !opts.oauth_device.is_empty() {
+        fail Problem { message: "Client certificates cannot be shared with a separate token endpoint" }
+    }
+    if opts.tls_signer.is_empty() {
+        if opts.client_cert.is_empty() || opts.client_key.is_empty() || !opts.signer_params.is_empty() {
+            fail Problem { message: "Supply both --rsh-client-cert and --rsh-client-key, or use --rsh-tls-signer" }
+        }
+        return
+    }
+    if !opts.client_cert.is_empty() || !opts.client_key.is_empty() {
+        fail Problem { message: "Select one client identity" }
+    }
+    for p in opts.signer_params {
+        let pair = p.split_once("=") catch { _ => fail Problem { message: "Expected a signer key=value pair" } }
+        if std.text.ascii_lower_str(pair.before.trim()) == "pin" {
+            fail Problem { message: "Use pin_env to keep PINs off the command line" }
+        }
+    }
+}
+
+test "client identities are unambiguous and scoped" {
+    validate_context(parse(["get", "https://example.test", "--rsh-client-cert", "c", "--rsh-client-key", "k"])?)?
+    validate_context(parse(["--rsh-tls-signer", "token", "--rsh-tls-signer-param", "pin_env=PIN", "cert", "localhost"])?)?
+    assert (try validate_context(parse(["get", "--rsh-client-cert", "c"])?)).is_err()
+    assert (try validate_context(parse(["get", "--rsh-tls-signer", "token", "--rsh-tls-signer-param", "PIN=x"])?)).is_err()
+    assert (try validate_context(parse(["get", "--rsh-tls-signer", "token", "--cache"])?)).is_err()
+    assert (try validate_context(parse(["api", "connect", "--rsh-tls-signer", "token"])?)).is_err()
+    assert (try validate_context(parse(["get", "--rsh-tls-signer", "token", "--oauth-token-url", "https://other"])?)).is_err()
+}

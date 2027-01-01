@@ -9,22 +9,22 @@ fn plugins(opts: Options) -> u8
         csv       built-in    CSV formatter and reader
         mcp       built-in    Expose a connected API as read-only MCP tools
         pkcs11    separate    Build the CBOR TLS signer with make signer
+        redact    separate    Mask sensitive JSON fields with make redact
 
         plugin install FILE | debug FILE | remove NAME | list
         Install and debug execute a local program. Only use trusted files.
+        Run a registered command directly by name.
+        Select explicit hooks with --auth-plugin NAME, --middleware NAME or --loader NAME.
+        Only pass auth settings with --auth-param-env KEY=ENV to trusted secret-aware plugins.
         Select a registered formatter with -o plugin:NAME or -o plugin:NAME:FORMAT.
         """)?
         std.sys.Stdio.write_out("\n")?
-        let dir = plugin_directory()?
-        if std.sys.Fs.exists(dir)? {
-            let names: Vec<str> = []
-            for entry in std.sys.Fs.list(dir)? {
-                if !entry.name.ends_with(".json") { continue }
-                let name = entry.name[0..entry.name.len()-5]
-                if plugin_name(name) { names.push(name.clone()) }
+        for name in plugin_names()? {
+            let entry = read_plugin(name)?
+            std.sys.Stdio.write_out("$name   ${std.text.join(entry.hooks, ", ")}\n")?
+            for cmd in entry.commands {
+                std.sys.Stdio.write_out("  ${cmd.name}  ${std.text.escape_term_hazards(cmd.summary)}\n")?
             }
-            names.sort()
-            for name in names { std.sys.Stdio.write_out("$name   registered formatter\n")? }
         }
         return 0
     }
@@ -35,18 +35,13 @@ fn plugins(opts: Options) -> u8
     if w.len() == 3 && (w[1] is "install" | "debug") {
         let path = std.sys.Fs.resolve(w[2])?
         let digest = fingerprint(path)?
-        let raw = run_plugin(path, true, [])?
+        let raw = run_plugin(path, "--rsh-plugin-manifest", [])?
         let m = decode_manifest(raw)?
         if w[1] == "debug" {
             std.sys.Stdio.write_out("${csv_json(m)?.encode()}\n")?
             return 0
         }
-        let info = formatter_info(m)?
-        let file = plugin_file(info.0)?
-        let record = Formatter { path: move path, digest: move digest, formats: info.1.clone() }
-        std.sys.Fs.make_dir_all(plugin_directory()?)?
-        std.sys.Fs.write_atomic(file, std.json.encode(record))?
-        std.sys.Stdio.write_out("Registered ${info.0} for ${std.text.join(record.formats, ", ")}\n")?
+        register_plugin(m, path, digest)?
         return 0
     }
     fail Problem { message: "Use plugin list, install FILE, debug FILE or remove NAME" }
@@ -58,13 +53,9 @@ priv fn load_formatter(output: str) -> (Formatter, str)
     if !(parts.len() is 2 | 3) || parts[0] != "plugin" {
         fail Problem { message: "Use -o plugin:NAME or -o plugin:NAME:FORMAT" }
     }
-    let data = std.sys.Fs.read_regular_bounded_nofollow(plugin_file(parts[1])?, 65536)?
-    let record = std.json.decode_bytes<Formatter>(data) catch {
-        _ => fail Problem { message: "Invalid formatter registration" }
-    }
+    let record = verified_plugin(parts[1], "formatter")?
     let fmt = if parts.len() == 2 { parts[1] } else { parts[2] }
     if !plugin_name(fmt) || !record.formats.contains(fmt) { fail Problem { message: "Unsupported plugin format" } }
-    if fingerprint(record.path)? != record.digest { fail Problem { message: "Plugin changed. Check it before reinstalling" } }
     (move record, fmt.clone())
 }
 
@@ -90,7 +81,7 @@ fn run_formatter(plugin: (Formatter, str), resp: http.ClientResponse, filter: st
     needs { std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let data = cbor_encode(select_value(resp, filter)?)?
     let input = formatter_input(plugin.1, resp.status, data)
-    let out = run_plugin(plugin.0.path, false, input)?
+    let out = run_plugin(plugin.0.path, "", input)?
     if std.sys.Stdio.is_tty(1) {
         let text = std.text.from_utf8(out) catch { _ => fail Problem { message: "Redirect binary plugin output to a file" } }
         std.sys.Stdio.write_out(terminal_text(text))?

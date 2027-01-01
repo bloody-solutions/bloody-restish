@@ -1,0 +1,67 @@
+namespace bloody_restish
+
+fn shell(opts: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let usage = """
+    shell completion bash|zsh|fish [--no-descriptions]
+    shell completion install bash|zsh|fish [--no-descriptions] --dry-run|--yes
+    shell setup bash|zsh|fish [--no-completion] --dry-run|--yes
+
+    Preview file changes with --dry-run. Only --yes writes files.
+    Static completions already omit descriptions.
+    Setup adds a zsh noglob alias or a forwarding function for Bash and fish.
+    Quote wildcard arguments in Bash and fish. Start a new shell after installation.
+    """
+    let words = opts.words
+    if opts.help || words.len() < 2 || (words.len() == 2 && words[1] == "completion") {
+        std.sys.Stdio.write_out("$usage\n")?
+        return 0
+    }
+    let setup = words.len() == 3 && words[1] == "setup"
+    let install = words.len() == 4 && words[1] == "completion" && words[2] == "install"
+    let name = words[words.len()-1]
+    let script = completion_script(name)?
+    if !setup && !install {
+        if words.len() != 3 || words[1] != "completion" || opts.no_completion || opts.dry_run || opts.yes {
+            fail Problem { message: usage }
+        }
+        std.sys.Stdio.write_out(script)?
+        return 0
+    }
+    if (!setup && opts.no_completion) || (setup && opts.no_descriptions) { fail Problem { message: usage } }
+    if !opts.dry_run && !opts.yes { fail Problem { message: "Preview with --dry-run or apply with --yes" } }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !std.path.is_abs(home) { fail Problem { message: "Set HOME to an absolute path" } }
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !std.path.is_abs(config) { config = std.path.join(home, ".config") }
+    let root = if name == "zsh" { std.sys.Env.var_non_empty("ZDOTDIR") ?? home.clone() } else { home.clone() }
+    let startup = if name == "fish" { std.path.join(config, "fish/config.fish") } else { std.path.join(root, ".${name}rc") }
+    let dest = if name == "fish" { std.path.join(config, "fish/completions/bloody-restish.fish") }
+        else { std.path.join(directory()?, "completions/bloody-restish.$name") }
+
+    // Validate every destination before making the first change.
+    let edits: Vec<ShellEdit> = []
+    if !opts.no_completion { edits.push(shell_script_edit(dest, script)?) }
+    if setup || name != "fish" {
+        let edit = shell_file(startup)?
+        if setup { add_shell_block(mut edit, "setup", shell_wrapper(name))? }
+        if name != "fish" && !opts.no_completion {
+            add_shell_block(mut edit, "completion", shell_source(name, dest))?
+        }
+        edits.push(move edit)
+    }
+    for edit in edits { apply_shell_edit(edit, opts.dry_run)? }
+    0
+}
+
+priv fn shell_wrapper(name: str) -> str {
+    if name == "zsh" { return "alias bloody-restish='noglob bloody-restish'" }
+    if name == "fish" { return "function bloody-restish\n    command bloody-restish $$argv\nend" }
+    "function bloody-restish { command bloody-restish \"$$@\"; }"
+}
+
+priv fn shell_source(name: str, dest: str) -> str {
+    let quoted = "'${dest.replace("'", "'\\''")}'"
+    let init = if name == "zsh" { "autoload -Uz compinit\n(( $$+functions[compdef] )) || compinit\n" } else { "" }
+    "${init}if [ -r $quoted ]; then\n    source $quoted\nfi"
+}

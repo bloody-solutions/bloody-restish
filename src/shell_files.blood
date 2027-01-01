@@ -1,0 +1,94 @@
+namespace bloody_restish
+
+priv struct ShellEdit { path: str, dir: str, existed: bool, original: str, data: str, preview: str = "" }
+
+priv fn shell_file(path: str) -> ShellEdit needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let bad = Problem { message: "Refusing an unsafe shell configuration path" }
+    if !path.starts_with("/") || std.text.escape_term_hazards(path) != path { fail bad }
+    let dir = std.path.parent(path) catch { _ => fail bad }
+    let current = "/"
+    for part in dir.split("/") {
+        if part.is_empty() { continue }
+        if part is "." | ".." { fail bad }
+        current = std.path.join(current, part)
+        let stat = std.sys.Fs.lstat(current) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            err => fail err,
+        }
+        if !(stat.kind is .Dir) { fail bad }
+    }
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            return ShellEdit { path: path.clone(), dir, existed: false, original: "", data: "" }
+        },
+        err => fail err,
+    }
+    if !(stat.kind is .File) || stat.nlink > 1 { fail bad }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576)?
+    let data = bytes.to_str() catch { _ => fail Problem { message: "Expected UTF-8 in $path" } }
+    if data.contains("\0") { fail bad }
+    ShellEdit { path: path.clone(), dir, existed: true, original: data.clone(), data: move data }
+}
+
+priv fn script_file(script: str) -> str {
+    let digest = std.enc.hex_str(std.hash.blake3(script))
+    "# bloody-restish completion $digest\n$script"
+}
+
+priv fn shell_script_edit(path: str, script: str) -> ShellEdit
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let edit = shell_file(path)?
+    if edit.existed {
+        let bad = Problem { message: "Refusing to overwrite an unmanaged or modified completion file at $path" }
+        let line = edit.original.split_once("\n") catch { _ => fail bad }
+        if edit.original != script_file(line.after) { fail bad }
+    }
+    edit.data = script_file(script)
+    edit
+}
+
+priv fn add_shell_block(mut edit: ShellEdit, label: str, commands: str) fails { Problem } {
+    let begin = "# >>> bloody-restish $label >>>"
+    let end = "# <<< bloody-restish $label <<<"
+    let block = "$begin\n$commands\n$end\n"
+    if edit.data.contains(begin) || edit.data.contains(end) {
+        if edit.data.contains(block) && edit.data.split(begin).len() == 2 && edit.data.split(end).len() == 2 { return }
+        fail Problem { message: "Review the existing $label block in ${edit.path}" }
+    }
+    if label == "setup" {
+        for line in edit.original.lines() {
+            let code = line.trim()
+            if code.starts_with("alias bloody-restish=") || code.starts_with("function bloody-restish") ||
+                code.starts_with("bloody-restish()") || code.starts_with("bloody-restish ()") {
+                fail Problem { message: "Existing bloody-restish wrapper in ${edit.path}" }
+            }
+        }
+    }
+    if !edit.data.is_empty() && !edit.data.ends_with("\n") { edit.data.push("\n") }
+    edit.data.push(block)
+    edit.preview.push(block)
+}
+
+priv fn apply_shell_edit(edit: ShellEdit, dry: bool)
+    needs { std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = std.text.escape_term_hazards(edit.path)
+    if edit.data == edit.original { std.sys.Stdio.write_out("Unchanged $path\n")?; return }
+    if dry {
+        std.sys.Stdio.write_out("Would write $path\n${edit.preview}")?
+        return
+    }
+    std.sys.Fs.make_dir_all(edit.dir)?
+    let latest = shell_file(edit.path)?
+    if edit.existed != latest.existed || edit.original != latest.original {
+        fail Problem { message: "File changed during shell setup at $path" }
+    }
+    if edit.existed {
+        // Preserve the startup file's original permissions on POSIX.
+        std.sys.Fs.write(edit.path, std.bytes.of_str(edit.data))?
+    } else {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(edit.path), .CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, edit.data)?
+    }
+    std.sys.Stdio.write_out("Wrote $path\n")?
+}

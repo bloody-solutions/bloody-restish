@@ -3,6 +3,7 @@ namespace bloody_restish
 priv fn format_value(v: std.json.Value, output: str, tty: bool) -> str fails { Problem } {
     if output == "raw" { return plain(v) }
     if output == "csv" { return csv_encode(v)? }
+    if output == "toon" { return toon(v)? }
     if output == "gron" { return gron(v)? }
     if output == "yaml" {
         let text = v.encode()
@@ -61,6 +62,11 @@ pub fn render(resp: http.ClientResponse, filter: str, output: str, include: bool
         std.sys.Stdio.write_out(head)?
     }
     if filter.is_empty() && resp.body.is_empty() { return }
+    if output == "image" {
+        if !(filter is "" | "body") { fail Problem { message: "Use -o image with the whole response body" } }
+        std.sys.Stdio.write_out(image_output(resp.bytes())?)?
+        return
+    }
     if filter.is_empty() && (output == "raw" || (!tty && output.is_empty())) {
         if tty { std.sys.Stdio.write_out(terminal_text(response_text(resp)?))? }
         else { std.sys.Stdio.write_out(resp.bytes())? }

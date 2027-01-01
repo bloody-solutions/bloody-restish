@@ -5,8 +5,9 @@ fn usage() -> str {
     bloody-restish 0.1.0
 
     bloody-restish [METHOD] URL [FIELDS]    Use the native Blood client
-    bloody-restish api connect NAME URL [--spec FILE]
+    bloody-restish api connect NAME URL [--spec FILE] [--loader PLUGIN]
     bloody-restish api profile NAME PROFILE BASE_URL [--token-env ENVNAME]
+    bloody-restish api auth inspect NAME | add NAME SCHEME --token-env ENV | remove NAME SCHEME
     bloody-restish api list | sync NAME | inspect NAME | remove NAME
     bloody-restish NAME [OPERATION [PATH-ARGS...]]
     bloody-restish diff LEFT RIGHT [--ignore /pointer]...
@@ -19,8 +20,10 @@ fn usage() -> str {
     bloody-restish plugin list | install FILE | debug FILE | remove NAME
     bloody-restish edit URL [FIELDS] [--dry-run | --yes]
     bloody-restish links URL
+    bloody-restish cert HOST[:PORT] | file:CHAIN.pem [--warn-days N] [-o json]
     bloody-restish doctor
-    bloody-restish shell completion bash | zsh | fish
+    bloody-restish shell completion [install] bash | zsh | fish
+    bloody-restish shell setup SHELL [--dry-run | --yes]
 
     Diff accepts files, HTTP(S) URLs and - for stdin. Exit 0 for equal, 1 for changes.
 
@@ -30,14 +33,20 @@ fn usage() -> str {
       -p PROFILE          Use a saved profile for a named operation
       --oauth-token-url HTTPS_URL --oauth-client-id-env VAR --oauth-client-secret-env VAR
       --oauth-device-url HTTPS_URL  Use device authorisation without a client secret
+      --oauth-authorize-url URL  Authorisation code with PKCE and a local callback
+      --rsh-auth SCHEME   Select bound credentials for an operation (join with +)
+      --auth-plugin NAME  Use an installed HTTPS auth plugin
+      --auth-param-env KEY=ENV   Read one auth parameter from an environment variable
+      --middleware NAME   Use a request or response plugin (repeatable)
       --oauth-scope TEXT  Request an OAuth client credentials scope
       -H 'Name: value'    Add a header (repeatable)
       -q name=value       Add a query parameter (repeatable)
       -d DATA             Send text, JSON or - for stdin
       -c TYPE             json, yaml, cbor, csv, text or a MIME type
       -f PATH             Select status, headers or a path like body.items[0].name
-      -o FORMAT           auto, raw, json, yaml, cbor, gron, table, csv, lines or ndjson
+      -o FORMAT           auto, raw, json, yaml, cbor, gron, image, toon, table, csv, lines or ndjson
       -o plugin:NAME      Use an explicitly installed local formatter
+      --rsh-print PARTS   Request (H headers, B body), response (h, b), pretty (p), colour (c)
       --rsh-sort-by KEY   Sort table rows by column
       --stream            Emit live SSE data or NDJSON records
       -L, --follow        Follow same-origin redirects on GET and HEAD
@@ -55,6 +64,9 @@ fn usage() -> str {
       -t TIME             Timeout in minutes, seconds or ms (default 30s)
       --expect PATH=JSON  Check a field or status (repeatable, exit 1 on mismatch)
       --rsh-ca-cert FILE  Use a PEM trust bundle for this invocation
+      --rsh-client-cert CHAIN.pem --rsh-client-key KEY.pem   Use mutual TLS
+      --rsh-tls-signer NAME --rsh-tls-signer-param KEY=VALUE   Use a signer plugin
+      --rsh-tls-min-version TLS1.3   Only TLS 1.3 is negotiated
       -i                  Include HTTP status and headers
       -v                  Print method, origin, status and sizes to stderr
       -S                  Suppress response output

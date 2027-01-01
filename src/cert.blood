@@ -1,0 +1,95 @@
+namespace bloody_restish
+
+priv fn cert_target(target: str) -> http.Url fails { Problem } {
+    let bad = Problem { message: "Expected an HTTPS endpoint" }
+    let url = http.parse_url(url_for(target)?) catch { _ => fail bad }
+    if !(url.scheme is .Https) { fail bad }
+    url
+}
+
+priv fn cert_date(seconds: i64) -> str {
+    // Certificates can legally outlive a nanosecond timestamp.
+    if seconds < -9_223_372_036 || seconds > 9_223_372_036 { return "Unix $seconds" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+}
+
+priv fn cert_warning(left: i64, days: u64) -> bool {
+    left <= 0 || (days > 0 && (left - 1).to_u64() / 86_400 < days)
+}
+
+@derive(std.Json)
+priv struct CertReport {
+    verified: bool,
+    chain_length: u64,
+    not_after: str,
+    seconds_remaining: i64,
+    origin: str = "",
+    protocol: str = "",
+    cipher: str = "",
+    alpn: str = "",
+    certificates: Vec<CertDetails> = [],
+}
+
+priv fn cert_text(info: CertReport) -> str {
+    let s = if info.verified { "${info.origin}  ${info.protocol}  ${info.cipher}  ${info.alpn}\n" }
+        else { "Local PEM file (inspection only, trust not verified)\n" }
+    if info.verified { s.push("Verified path length  ${info.chain_length}\n") }
+    s.push("Leaf expires  ${info.not_after} (${info.seconds_remaining} seconds left)\n")
+    if info.certificates.is_empty() { s.push("Certificate details unavailable in this build\n") }
+    else { s.push("Supplied certificates  ${info.certificates.len()}\n") }
+    for item in info.certificates {
+        s.push("\nSubject  ${std.text.escape_term_hazards(item.subject)}\n")
+        s.push("Issuer   ${std.text.escape_term_hazards(item.issuer)}\n")
+        for san in item.names { s.push("Name     ${std.text.escape_term_hazards(san)}\n") }
+        s.push("Valid    ${item.not_before} to ${item.not_after}\n")
+    }
+    s
+}
+
+priv fn cert_verified(origin: str, peer: tls.PeerInfo, now: i64) -> CertReport fails { Problem } {
+    let cipher = match peer.suite {
+        .Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256",
+        .Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384",
+        .ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256",
+    }
+    CertReport {
+        verified: true, chain_length: peer.chain_len.to_u64(), not_after: cert_date(peer.not_after),
+        seconds_remaining: peer.not_after - now, certificates: cert_chain(peer_chain(peer))?,
+        origin: origin.clone(), protocol: "TLS 1.3", cipher, alpn: peer.alpn.clone() ?? "",
+    }
+}
+
+fn cert_command(opts: Options) -> u8
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, tls.Tls,
+            std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let usage = "cert HOST[:PORT] | file:CHAIN.pem [--warn-days N] [-o json] [--rsh-ca-cert FILE]"
+    if opts.help {
+        std.sys.Stdio.write_out("$usage\nVerify remote TLS 1.3 and check expiry, or inspect a local PEM chain offline.\n")?
+        return 0
+    }
+    if opts.words.len() != 2 || opts.dry_run || opts.stream || !(opts.output is "" | "json") || !opts.headers.is_empty() ||
+        opts.data.is_some() || !opts.query.is_empty() || !opts.filter.is_empty() { fail Problem { message: usage } }
+    let target = opts.words[1]
+    let info = if target.starts_with("file:") {
+        let certs = cert_local(target[5..target.len()].clone())?
+        CertReport {
+            verified: false, chain_length: certs.len(), not_after: certs[0].not_after.clone(),
+            seconds_remaining: certs[0].expiry_unix - std.time.wall_ns() / 1_000_000_000, certificates: move certs,
+        }
+    } else {
+        let url = cert_target(target)?
+        let peer = cert_remote(url, opts.timeout_ms)?
+        cert_verified(http.origin(url), peer, std.time.wall_ns() / 1_000_000_000)?
+    }
+    if !opts.silent {
+        let text = if opts.output == "json" { "${std.json.encode(info)}\n" } else { cert_text(info) }
+        std.sys.Stdio.write_out(text)?
+    }
+    if !cert_warning(info.seconds_remaining, opts.warn_days) { return 0 }
+    if !opts.silent {
+        let msg = if info.seconds_remaining <= 0 { "Leaf certificate expired" }
+            else { "Leaf certificate expires within ${opts.warn_days} days" }
+        std.sys.Stdio.eprintln(msg)
+    }
+    1
+}

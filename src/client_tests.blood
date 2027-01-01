@@ -1,7 +1,7 @@
 namespace bloody_restish
 
 test "a piped request becomes a POST and renders only the selected fields" {
-    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+    provide { OAuthBrowser.Disabled, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/orders", 201, r#"{"data":[{"id":2,"price":12,"private":"hidden"}]}"#)
         std.sys.Stdio.Capture.feed_text(r#"{"sku":2}"#)
         let opts = parse(["example.test/orders", "-f", "body.data[].{id,price}", "-o", "csv", "--expect", "status=201"])?
@@ -14,7 +14,7 @@ test "a piped request becomes a POST and renders only the selected fields" {
 }
 
 test "a named API imports YAML, selects a profile and checks the response" {
-    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+    provide { OAuthBrowser.Disabled, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
         std.sys.Fs.write_atomic("/example.yaml", """
         openapi: 3.1.0
@@ -37,7 +37,7 @@ test "a named API imports YAML, selects a profile and checks the response" {
 }
 
 test "retry transient reads but never replay a POST" {
-    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+    provide { OAuthBrowser.Disabled, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/items", 503, "busy")
         http.ClientStubCtrl.on_post("/items", 503, "busy")
         assert execute(parse(["get", "example.test/items", "--rsh-retry", "2"])?)? == 5
@@ -62,7 +62,7 @@ test "YAML preserves a nested JSON document" {
 }
 
 test "redirects opt in and never forward a credential across origins" {
-    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+    provide { OAuthBrowser.Disabled, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         for target in ["/from", "/to", "https://other.test/x"] {
             let h = http.ClientHeaders.new()
             h.append("Location", target)?

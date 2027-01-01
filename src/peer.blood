@@ -1,0 +1,16 @@
+namespace bloody_restish
+
+// Stock Blood 0.0.30 exposes the verified path length and leaf expiry only.
+// The native build replaces this file with native/peer.blood.
+priv fn peer_chain(_peer: tls.PeerInfo) -> Vec<Vec<u8>> { [] }
+
+test "stock TLS reports verified metadata without fabricating a chain" {
+    let peer = tls.PeerInfo {
+        suite: .Aes128GcmSha256, group: .X25519, scheme: .EcdsaP256Sha256,
+        alpn: .None, chain_len: 2, not_after: 1_810_000_000,
+    }
+    let info = cert_verified("https://example.test", peer, 1_800_000_000)?
+    assert info.verified && info.chain_length == 2 && info.certificates.is_empty()
+    assert info.seconds_remaining == 10_000_000
+    assert cert_text(info).contains("Certificate details unavailable")
+}

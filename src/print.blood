@@ -1,0 +1,76 @@
+namespace bloody_restish
+
+fn print_parts(value: str) -> str fails { Problem } {
+    if value == "auto" { return "" }
+    let bad = Problem { message: "Use --rsh-print auto or H, B, h, b with optional p and c" }
+    let show = false
+    for i in 0..value.len() {
+        match value.byte(i) {
+            'H' | 'B' | 'h' | 'b' => show = true,
+            'p' | 'c' => (),
+            _ => fail bad,
+        }
+    }
+    if !show { fail bad }
+    value.clone()
+}
+
+priv fn print_headers(line: str, headers: http.ClientHeaders, colour: bool) -> str {
+    let text = if colour { "\x1b[1;36m$line\x1b[0m\n" } else { "$line\n" }
+    for h in headers.entries() {
+        let v = if credential_header(h.name) { "<redacted>" } else { std.text.from_utf8_lossy(h.value) }
+        text.push("${h.name}: ${std.text.escape_term_hazards(v)}\n")
+    }
+    text.push("\n")
+    text
+}
+
+fn print_request(req: http.ClientRequest, parts: str) needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if parts.contains("H") {
+        let url = std.url.parse(req.url) catch { _ => fail Problem { message: "Invalid URL" } }
+        let href = url.href()
+        let end = href.find("?") ?? href.len()
+        let path = href[url.origin().len()..end]
+        let suffix = if end == href.len() { "" } else { "?<redacted>" }
+        let line = "${http.method_name(req.method)} $path$suffix HTTP/1.1"
+        let headers = req.headers.clone()
+        let origin = url.origin().split_once("://") catch { _ => fail Problem { message: "Invalid URL" } }
+        headers.set("Host", origin.after) catch { _ => fail Problem { message: "Invalid host" } }
+        std.sys.Stdio.write_out(print_headers(line, headers, parts.contains("c")))?
+    }
+    if parts.contains("B") {
+        let body = match req.body {
+            .Empty => return,
+            .Bytes { data } => std.text.from_utf8_lossy(data),
+            .Text { data } | .Json { data } => data.clone(),
+        }
+        let text = if parts.contains("p") { std.json.format_pretty(body) ?? body.clone() } else { body.clone() }
+        std.sys.Stdio.write_out(terminal_text(text))?
+        if !text.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
+    }
+}
+
+fn print_response(resp: http.ClientResponse, opts: Options) needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let parts = opts.parts
+    if parts.is_empty() { return render(resp, opts.filter, opts.output, opts.include, opts.columns, opts.sort_by)? }
+    if parts.contains("h") {
+        let line = "HTTP ${resp.status} ${http.reason(resp.status)}"
+        std.sys.Stdio.write_out(print_headers(line, resp.headers, parts.contains("c")))?
+    }
+    if !parts.contains("b") { return }
+    let output = if opts.output.is_empty() || opts.output == "json" {
+        if parts.contains("p") { "auto" } else { "json" }
+    } else { opts.output.clone() }
+    render(resp, opts.filter, output, false, opts.columns, opts.sort_by)?
+}
+
+test "print parts keep credentials and query values out of the header preview" {
+    provide { std.sys.Stdio.Capture } {
+        let opts = parse(["--rsh-print", "HB", "-H", "Authorization: Bearer secret"] )?
+        let req = request(.Post, "https://example.test/a?token=secret", opts, .Json { data: "{}" })?
+        print_request(req, opts.parts)?
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("POST /a?<redacted>") && !text.contains("secret") && text.ends_with("{}\n")
+        assert (try print_parts("pc")).is_err() && (try print_parts("xb")).is_err()
+    }
+}

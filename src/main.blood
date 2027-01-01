@@ -21,16 +21,19 @@ pub fn main() -> u8 {
                 if bin == "restish-csv" || bin.ends_with("/restish-csv") { return csv_plugin(args)? }
             }
             if !args.is_empty() && args[0] == "csv" { return csv_plugin(args.slice(1, args.len()))? }
-            let opts = configured(args)?
-            if opts.stream {
-                let reactor = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }
-                provide { TrustRoots(opts.ca_cert), tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(reactor) } {
-                    return execute(opts)?
+            let opts = plugin_options(args)?
+            validate_context(opts)?
+            resolve_identity(mut opts)?
+            provide { TrustRoots(opts.ca_cert), tls.Unaudited, OAuthBrowser.Loopback } {
+                if !opts.words.is_empty() && opts.words[0] == "cert" { return cert_command(opts)? }
+                if opts.stream {
+                    let reactor = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }
+                    provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(reactor) } {
+                        return execute_cli(opts)?
+                    }
                 }
-            }
-            let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-            provide { TrustRoots(opts.ca_cert), tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(cfg) } {
-                execute(opts)?
+                let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                provide { http.DnsLookup, http.ClientFetch(cfg) } { execute_cli(opts)? }
             }
         } catch {
             Problem { message } => {

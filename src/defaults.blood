@@ -7,7 +7,7 @@ fn configured(args: Vec<str>) -> Options
     if opts.words.is_empty() || opts.version || opts.help { return opts }
     let first = opts.words[0]
     if first is "config" | "edit" | "bulk" | "api" | "cache" | "diff" | "mcp" | "help" | "version" |
-        "shell" | "doctor" | "links" | "plugin" { return opts }
+        "shell" | "doctor" | "links" | "plugin" | "cert" { return opts }
     if valid_name(first) && opts.profile.is_empty() {
         opts.profile = std.sys.Env.var_non_empty("RSH_PROFILE") ?? ""
     }

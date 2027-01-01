@@ -29,6 +29,7 @@ priv fn set_option(mut opts: Options, key: str, move value: str) fails { Problem
         "-p" | "--rsh-profile" => opts.profile = move value,
         "-s" | "--rsh-server" => opts.server = move value,
         "--rsh-config" => opts.config = move value,
+        "--oauth-authorize-url" => opts.oauth_authorize = move value,
         "--oauth-device-url" => opts.oauth_device = move value,
         "--oauth-token-url" => opts.oauth_url = move value,
         "--oauth-client-id-env" => opts.oauth_id = move value,
@@ -55,6 +56,20 @@ priv fn set_option(mut opts: Options, key: str, move value: str) fails { Problem
         },
         "--url-template" => opts.url_template = move value,
         "-m" | "--match" => opts.match_expr = move value,
+        "--rsh-print" => opts.parts = print_parts(value)?,
+        "--loader" => opts.loader = move value,
+        "--rsh-auth" => opts.auth = move value,
+        "--auth-plugin" => opts.auth_plugin = move value,
+        "--middleware" => opts.middleware.push(move value),
+        "--auth-param-env" => opts.auth_env.push(move value),
+        "--warn-days" => opts.warn_days = std.num.parse_u64(value) catch { _ => fail Problem { message: "Expected a number of days" } },
+        "--rsh-client-cert" => opts.client_cert = move value,
+        "--rsh-client-key" => opts.client_key = move value,
+        "--rsh-tls-signer" => opts.tls_signer = move value,
+        "--rsh-tls-signer-param" => opts.signer_params.push(move value),
+        "--rsh-tls-min-version" => {
+            if !(value is "1.2" | "1.3" | "TLS1.2" | "TLS1.3") { fail Problem { message: "TLS 1.3 only. Use a minimum of 1.2 or 1.3" } }
+        },
         "--spec" => opts.spec = move value,
         "--ignore" => opts.ignore.push(move value),
         _ => {
