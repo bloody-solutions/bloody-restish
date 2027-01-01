@@ -1,7 +1,7 @@
 namespace bloody_restish
 
 fn plugins(opts: Options) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } fails { Problem, std.sys.IoError } {
     let w = opts.words
     if w.len() == 1 || (w.len() == 2 && w[1] == "list") || opts.help {
         std.sys.Stdio.write_out("""
@@ -12,6 +12,10 @@ fn plugins(opts: Options) -> u8
         redact    separate    Mask sensitive JSON fields with make redact
 
         plugin install FILE | debug FILE | remove NAME | list
+        plugin install OWNER/REPO NAME --yes [--sha256 HEX]
+        plugin install HTTPS_URL [NAME] --yes --sha256 HEX
+        Remote installs check the whole download before extracting or running it.
+        GitHub supplies a release digest. An independent pin provides an additional check.
         Install and debug execute a local program. Only use trusted files.
         Run a registered command directly by name.
         Select explicit hooks with --auth-plugin NAME, --middleware NAME or --loader NAME.
@@ -29,12 +33,19 @@ fn plugins(opts: Options) -> u8
         return 0
     }
     if w.len() == 3 && w[1] == "remove" {
-        std.sys.Fs.remove(plugin_file(w[2])?)?
+        plugin_remove(w[2])?
         return 0
     }
+    if w.len() >= 3 && w[1] == "install" && (w.len() == 4 || (w.len() == 3 && w[2].contains("://"))) {
+        let name = if w.len() == 4 { plugin_source_name(w[3])? } else { "" }
+        let pin = if opts.plugin_sha256.is_empty() { "" } else { plugin_digest(opts.plugin_sha256)? }
+        plugin_remote_install(opts, w[2], name, pin)?
+        return 0
+    }
+    if opts.yes { fail Problem { message: "Use --yes with OWNER/REPO NAME or a pinned HTTPS URL" } }
     if w.len() == 3 && (w[1] is "install" | "debug") {
-        let path = std.sys.Fs.resolve(w[2])?
-        let digest = fingerprint(path)?
+        let path = if w[1] == "install" { plugin_local_path(w[2])? } else { std.sys.Fs.resolve(w[2])? }
+        let digest = fingerprint(path, opts.plugin_sha256)?
         let raw = run_plugin(path, "--rsh-plugin-manifest", [])?
         let m = decode_manifest(raw)?
         if w[1] == "debug" {

@@ -21,7 +21,7 @@ priv fn cache_entries(dir: str) -> Map<str, u64> needs { std.sys.Fs } fails { st
     files
 }
 
-priv fn cache_save(dir: str, key: str, resp: http.ClientResponse, stored: i64)
+priv fn cache_save(dir: str, key: str, resp: http.ClientResponse, stored: i64, limit: u64 = 33_554_432)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if resp.status != 200 || resp.body.len() > CACHE_BODY_LIMIT || cache_lifetime(resp.headers, stored) == 0 { return }
     let headers: Vec<CacheHeader> = []
@@ -32,7 +32,7 @@ priv fn cache_save(dir: str, key: str, resp: http.ClientResponse, stored: i64)
     }
     let record = CachedResponse { key: key.clone(), stored, headers, body: std.enc.base64_str(resp.bytes(), .Standard) }
     let encoded = std.json.encode(record)
-    if encoded.len() > CACHE_FILE_LIMIT { return }
+    if encoded.len() > std.num.min(CACHE_FILE_LIMIT, limit) { return }
     let files = cache_entries(dir)?
     let name = "br-v1-$key.rsh"
     let path = std.path.join(dir, name)
@@ -40,7 +40,7 @@ priv fn cache_save(dir: str, key: str, resp: http.ClientResponse, stored: i64)
     let total = encoded.len()
     for file in files.keys_view() {
         if file != name { total += files.get(file) ?? 0 }
-        if total > 32 * 1024 * 1024 { return }
+        if total > limit { return }
     }
     std.sys.Fs.make_dir_all(dir)?
     std.sys.Fs.write_atomic(path, encoded)?

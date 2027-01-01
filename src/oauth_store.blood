@@ -1,0 +1,84 @@
+namespace bloody_restish
+
+// Token state is separate from cached HTTP responses. The path names the
+// API and profile so logout does not need client credentials or network I/O.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OAuthState {
+    access: str,
+    refresh: str = "",
+    expiry: i64 = 0,
+    context: str,
+}
+
+priv fn oauth_directory(create: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let parent = directory()?
+    if create { std.sys.Fs.make_dir_all(parent)? }
+    if !std.sys.Fs.exists(parent)? { return "" }
+    let invalid = Problem { message: "Use a private, unlinked OAuth directory" }
+    let root = std.sys.Fs.lstat(parent)?
+    if !(root.kind is .Dir) || (root.mode & 18) != 0 { fail invalid }
+    let dir = std.path.join(parent, "oauth")
+    if create {
+        let created = try std.sys.Fs.create_dir_mode(dir, 448)
+        if created is .Err(err) && !(err.kind is .Exists) { fail err }
+    }
+    if !std.sys.Fs.exists(dir)? { return "" }
+    let meta = std.sys.Fs.lstat(dir)?
+    if !(meta.kind is .Dir) || (meta.mode & 63) != 0 { fail invalid }
+    dir
+}
+
+priv fn oauth_path(opts: Options, endpoint: str, origin: str, client: str) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if opts.oauth_no_cache { return "" }
+    let name = opts.oauth_cache.clone()
+    if name.is_empty() && !opts.words.is_empty() && valid_name(opts.words[0]) { name = opts.words[0].clone() }
+    if name.is_empty() { return "" }
+    let profile = if opts.oauth_profile.is_empty() { opts.profile.clone() } else { opts.oauth_profile.clone() }
+    if !valid_name(name) || (!profile.is_empty() && !valid_name(profile)) {
+        fail Problem { message: "Invalid OAuth cache name or profile" }
+    }
+    let binding: Vec<str> = [endpoint.clone(), origin.clone(), client.clone(), opts.oauth_id.clone(),
+        opts.oauth_authorize.clone(), opts.oauth_device.clone(), opts.oauth_secret.clone(),
+        opts.oauth_scope.clone(), opts.oauth_method.clone(), std.json.encode(opts.oauth_params), opts.ca_cert.clone()]
+    let key = std.enc.hex_str(std.hash.blake3(std.json.encode(binding)))
+    let dir = oauth_directory(true)?
+    if dir.is_empty() { fail Problem { message: "Cannot initialise OAuth cache" } }
+    std.path.join(dir, "$name.$profile.$key.json")
+}
+
+priv fn oauth_read(path: str) -> Option<OAuthState> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if path.is_empty() || !std.sys.Fs.exists(path)? { return .None }
+    let meta = std.sys.Fs.lstat(path)?
+    let bad = Problem { message: "Unsafe or invalid cached OAuth credentials. Use api auth logout" }
+    if !(meta.kind is .File) || meta.nlink > 1 || (meta.mode & 63) != 0 { fail bad }
+    let file = std.sys.Fs.read_regular_bounded_nofollow(path, 131_072)?
+    let saved = std.json.decode_bytes<OAuthState>(file.view_of()) catch { _ => fail bad }
+    if saved.context != path || !bearer_token(saved.access) || saved.expiry < 0 { fail bad }
+    .Some(move saved)
+}
+
+priv fn oauth_write(path: str, state: OAuthState) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if path.is_empty() { return }
+    let value = std.json.encode(state)
+    if value.len() > 131_072 { fail Problem { message: "OAuth token record exceeds 128 KiB" } }
+    let file = std.sys.AtomicFile.create(path, 384)?
+    file.write_all(value) catch { err => { file.abort(); fail err } }
+    file.commit()?
+}
+
+priv fn oauth_logout(name: str, profile: str, all: bool)
+    needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    if !valid_name(name) || (!profile.is_empty() && (all || !valid_name(profile))) {
+        fail Problem { message: "Select a valid API and either a profile or --all-profiles" }
+    }
+    let dir = oauth_directory(false)?
+    if dir.is_empty() { return }
+    let prefix = if all { "$name." } else { "$name.$profile." }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind is .File && entry.name.starts_with(prefix) && entry.name.ends_with(".json") {
+            std.sys.Fs.remove(std.path.join(dir, entry.name))?
+        }
+    }
+}

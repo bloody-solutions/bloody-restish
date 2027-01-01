@@ -1,0 +1,68 @@
+namespace bloody_restish
+
+// Keep the pre-v2 Blood defaults as a separate schema. Never write those
+// keys into a shared Restish document, where they would break Go clients.
+priv fn settings_native(v: std.json.Value) -> bool {
+    if v.get_view("cache") is .Some(field) && field.is_bool() { return true }
+    for name in ["output", "retry", "retry_max_wait", "timeout", "max_pages", "max_items", "max_body_size"] {
+        if v.get_view(name).is_some() { return true }
+    }
+    false
+}
+
+priv fn settings_json(data: str) -> std.json.Value fails { Problem } {
+    let bad = Problem { message: "Expected a JSON configuration object without duplicate keys" }
+    if data.len() > 1024 * 1024 { fail Problem { message: "Configuration exceeds 1 MiB" } }
+    let v = std.json.Value.parse(data) catch { _ => fail bad }
+    if !v.is_object() || (try compare_json(data, data, [])).is_err() { fail bad }
+    v
+}
+
+priv fn settings_load(path: str) -> (std.json.Value, str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return (body_object(), "") }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 1024 * 1024)?
+    let text = data.to_str() catch { _ => fail Problem { message: "Expected UTF-8 settings" } }
+    let v = settings_json(settings_clean(text)?)?
+    if !settings_native(v) && (std.sys.Fs.lstat(path)?.mode & 63) != 0 {
+        fail Problem { message: "Restish config must be private. Use chmod 600 on the selected file" }
+    }
+    (v, text)
+}
+
+priv fn settings_keys(v: std.json.Value) -> Vec<str> fails { Problem } {
+    let .Object { keys, .. } = v else { fail Problem { message: "Expected a configuration object" } }
+    let result: Vec<str> = []
+    for i in 0..keys.len() { result.push(keys[i].clone()) }
+    result.sort()
+    result
+}
+
+priv fn setting(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? body_object()
+}
+
+priv fn setting_string(v: std.json.Value, key: str, fallback: str = "") -> str fails { Problem } {
+    let .Some(child) = v.get_view(key) else { return fallback.clone() }
+    let .Some(s) = child.as_str() else { fail Problem { message: "Expected a string in config" } }
+    s
+}
+
+priv fn settings_limit(v: std.json.Value) -> u64 fails { Problem } {
+    let cache = setting(v, "cache")
+    for key in settings_keys(cache)? {
+        if key != "max_size" { fail Problem { message: "The only supported cache key is max_size" } }
+    }
+    let value = std.text.ascii_lower_str(setting_string(cache, "max_size")?)
+    if value.is_empty() { return 32 * 1024 * 1024 }
+    let bad = Problem { message: "Use a cache size like 500MB or 16MiB" }
+    let i: u64 = 0
+    while i < value.len() && std.text.is_ascii_digit(value.byte(i)) { i += 1 }
+    let n = std.num.parse_u64(value[0..i]) catch { _ => fail bad }
+    let scale: u64 = match value[i..value.len()].trim() {
+        "" | "b" => 1, "kb" => 1000, "mb" => 1_000_000, "gb" => 1_000_000_000,
+        "kib" => 1024, "mib" => 1_048_576, "gib" => 1_073_741_824,
+        _ => fail bad,
+    }
+    if n > std.u64.MAX / scale { fail bad }
+    n * scale
+}

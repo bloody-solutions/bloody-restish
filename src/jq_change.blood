@@ -1,0 +1,56 @@
+namespace bloody_restish
+
+priv fn jq_change_object(mut ctx: JqBudget, node: std.json.Value, change: JqChange, i: u64, depth: u64)
+    -> std.json.Value fails { Problem }
+{
+    let key = change.path[i].as_str()
+    let found = false
+    let out = std.json.object()
+    if node is .Object { keys, values } {
+        for j in 0..keys.len() {
+            if key.is_none() || key == .Some(keys[j].clone()) {
+                found = true
+                let child = jq_apply(mut ctx, values[j], change, i+1, depth)?
+                if child is .Some(v) { out.push(keys[j], v) }
+            } else { out.push(keys[j], values[j]) }
+        }
+    } else if !node.is_null() { fail Problem { message: "Expected an object for field assignment" } }
+    if !found && key is .Some(name) {
+        let child = jq_apply(mut ctx, .Null, change, i+1, depth)?
+        if child is .Some(v) { out.push(name, v) }
+    }
+    out.finish()
+}
+
+priv fn jq_change_list(mut ctx: JqBudget, node: std.json.Value, change: JqChange, i: u64, depth: u64)
+    -> std.json.Value fails { Problem }
+{
+    let all = change.path[i].is_null()
+    let invalid = Problem { message: "Invalid array index for assignment" }
+    if !node.is_array() && (all || !node.is_null()) { fail invalid }
+    let index = change.path[i].as_i64() ?? 0
+    if index < 0 { index += node.len().to_i64() }
+    if index < 0 || index >= 250_000 || node.len() > 250_000 { fail invalid }
+    let out = std.buf.new<std.json.Value>()
+    if node is .List { items } {
+        for j in 0..items.len() {
+            if all || j == index.to_u64() {
+                let child = jq_apply(mut ctx, items[j], change, i+1, depth)?
+                if child is .Some(v) { out.push(move v) }
+            } else { out.push(items[j].clone()) }
+        }
+    }
+    if !all && index.to_u64() >= node.len() {
+        let child = jq_apply(mut ctx, .Null, change, i+1, depth)?
+        if child is .Some(v) {
+            // Charge inserted slots before growing sparse arrays. Otherwise
+            // an outer wildcard could allocate many large arrays at once.
+            let gap = index.to_u64()-node.len()
+            ctx.slots += gap
+            if ctx.slots > 250_000 { fail Problem { message: "jq result too large" } }
+            for _ in 0..gap { out.push(.Null) }
+            out.push(move v)
+        }
+    }
+    .List { items: move out }
+}

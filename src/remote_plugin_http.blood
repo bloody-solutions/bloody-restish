@@ -1,0 +1,60 @@
+namespace bloody_restish
+
+priv fn plugin_redirect(current: str, location: str, github: bool) -> str fails { Problem } {
+    let bad = Problem { message: "Refusing an unsafe plugin download redirect" }
+    let base = std.url.parse(current) catch { _ => fail bad }
+    let target = base.resolve(location) catch { _ => fail bad }
+    if location.is_empty() || target.scheme != "https" || !target.userinfo.is_empty() || target.fragment.is_some() { fail bad }
+    if target.origin() == base.origin() { return target.href() }
+    let cdn = target.host is "release-assets.githubusercontent.com" | "objects.githubusercontent.com" |
+        "github-releases.githubusercontent.com"
+    if !github || !cdn || target.port.is_some() || base.origin() != "https://github.com" { fail bad }
+    target.href()
+}
+
+// A download never inherits request headers, credentials, query flags or middleware.
+priv fn plugin_download(url: str, limit: u64, github: bool, timeout_ms: u64) -> Vec<u8>
+    needs { http.Client, std.sys.Stdio } fails { Problem }
+{
+    let target = url_for(url)?
+    if !target.starts_with("https://") { fail Problem { message: "Use an HTTPS plugin URL" } }
+    for _ in 0..5 {
+        let req = request(.Get, target, Options { timeout_ms }, .Empty)?
+        req.max_response_bytes = limit
+        req.headers.set("Accept-Encoding", "identity") catch { _ => fail Problem { message: "Invalid download request" } }
+        let resp = send(req, false)?
+        if resp.status == 200 {
+            if resp.body.is_empty() || resp.body.len() > limit { fail Problem { message: "Empty or oversized plugin download" } }
+            return move resp.body
+        }
+        if !(resp.status is 301 | 302 | 303 | 307 | 308) {
+            fail Problem { message: "Plugin download failed with HTTP ${resp.status}" }
+        }
+        let locations = resp.headers.get_all("Location")
+        if locations.len() != 1 { fail Problem { message: "Expected one redirect location" } }
+        target = plugin_redirect(target, locations[0], github)?
+    }
+    fail Problem { message: "Too many plugin download redirects" }
+}
+
+priv fn plugin_source(opts: Options, source: str, name: str, pin: str) -> PluginAsset
+    needs { http.Client, std.sys.Stdio } fails { Problem }
+{
+    if source.starts_with("https://") {
+        if pin.is_empty() { fail Problem { message: "Supply a trusted --sha256 for a direct HTTPS plugin download" } }
+        let url = url_for(source)?
+        let parsed = std.url.parse(url) catch { _ => fail Problem { message: "Invalid plugin download URL" } }
+        return PluginAsset { url, file: parsed.path.clone(), pin: pin.clone(), name: name.clone() }
+    }
+    if !plugin_repo(source) || name.is_empty() {
+        fail Problem { message: "Use plugin install OWNER/REPO NAME --yes or a pinned HTTPS URL" }
+    }
+    let os = match std.os.target() {
+        .Linux => "linux", .MacOs => "darwin", .Windows => "windows",
+        _ => fail Problem { message: "Unsupported plugin platform" },
+    }
+    let cpu = match std.os.host_cpu() { .X86_64 => "amd64", .Aarch64 => "arm64" }
+    let url = "https://api.github.com/repos/$source/releases/latest"
+    let raw = plugin_download(url, 4 * 1024 * 1024, false, opts.timeout_ms)?
+    plugin_release(raw, source, name, pin, PluginPlatform { os, cpu })?
+}

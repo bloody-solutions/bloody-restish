@@ -34,19 +34,19 @@ priv fn cache_directory() -> str needs { std.sys.Env, std.sys.Fs } fails { Probl
 
 fn cached_send(req: http.ClientRequest, opts: Options) -> http.ClientResponse
     needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
-    if !cacheable_request(req, opts) { return retry_send(req, opts)? }
+    if opts.cache_max_bytes == 0 || !cacheable_request(req, opts) { return retry_send(req, opts)? }
     let dir = cache_directory()?
     let key = std.enc.hex_str(std.hash.blake3(req.url))
     let path = std.path.join(dir, "br-v1-$key.rsh")
     let now = std.time.wall_ns() / 1_000_000_000
-    if (try std.sys.Fs.read_regular_bounded_nofollow(path, CACHE_FILE_LIMIT)) is .Ok(file)
+    if (try std.sys.Fs.read_regular_bounded_nofollow(path, std.num.min(CACHE_FILE_LIMIT, opts.cache_max_bytes))) is .Ok(file)
         && (try std.json.decode_bytes<CachedResponse>(file.view_of())) is .Ok(entry)
         && entry.key == key && cache_restore(entry, req, now) is .Some(resp) {
         if opts.verbose { std.sys.Stdio.eprintln("Cache hit") }
         return resp
     }
     let resp = retry_send(req, opts)?
-    cache_save(dir, key, resp, std.time.wall_ns() / 1_000_000_000)?
+    cache_save(dir, key, resp, std.time.wall_ns() / 1_000_000_000, opts.cache_max_bytes)?
     resp
 }
 

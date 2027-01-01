@@ -1,0 +1,72 @@
+namespace bloody_restish
+
+priv fn jq_language(s: str) -> str fails { Problem } {
+    let ctx = JqBudget {}
+    let rows = jq_eval(mut ctx, .Null, s, 0)?
+    assert ctx.vars.is_empty() && ctx.defs.is_empty()
+    jq_result(rows).encode()
+}
+
+test "jq variable bindings keep the original input and permit shadowing" {
+    assert jq_language(r#"[1,2] | length as $n | map(. * $n)"#)? == "[2,4]"
+    assert jq_language(r#"1 as $x | [(2 as $x | $x),$x]"#)? == "[2,1]"
+    assert jq_language(r#"(1,2) as $v | {$v}"#)? == r#"[{"v":1},{"v":2}]"#
+    assert jq_language(r#""val" as $k | {($k):13} | .[$k]"#)? == "13"
+    assert jq_language(r#"2 as $x | [1,2,3] | .[:$x]"#)? == "[1,2]"
+    assert (try jq_language(r#"(1 as $x | .) | $x"#)).is_err()
+    assert (try jq_language(r#". as $2 | ."#)).is_err()
+}
+
+test "conditionals respect scope, nesting and quoted keywords" {
+    assert jq_language("if (true,false) then 1 else 2 end")? == "[1,2]"
+    assert jq_language("if false then 4 elif true then if false then 2 else 3 end else 1 end")? == "3"
+    assert jq_language("4 | if false then 3 end")? == "4"
+    assert jq_language(r#"{"if":true,"end":2} | if .if then .end else "end" end"#)? == "2"
+    assert jq_language(r#"if true then "then | elif, else" else (1 / 0) end"#)? == r#""then | elif, else""#
+    for s in ["if true then 5", "if false else 2 end", "if true then else 1 end"] {
+        assert (try jq_language(s)).is_err()
+    }
+}
+
+test "reduce and foreach retain updates, lexical variables and stream order" {
+    assert jq_language(r#"reduce (1,2,3) as $v (0; . + $v)"#)? == "6"
+    assert jq_language(r#"reduce empty as $v (1; . + $v)"#)? == "1"
+    assert jq_language(r#"reduce (1,2) as $x ((1,2); .+$x)"#)? == "[4,5]"
+    assert jq_language(r#"reduce (1,2) as $v (3; empty)"#)? == "3"
+    assert jq_language(r#"foreach range(1;4) as $v (0; . + $v; . * 2)"#)? == "[2,6,12]"
+    assert jq_language(r#"[foreach (1,2) as $v (0; .+$v, .-$v)]"#)? == "[1,-1,1,-3]"
+    assert jq_language(r#"reduce ("x","y","x") as $v ({}; .[$v] += 1)"#)? == r#"{"x":2,"y":1}"#
+    assert (try jq_language(r#"reduce (1,2) as $v (0)"#)).is_err()
+}
+
+test "assignment distinguishes the old value from the input" {
+    assert jq_language(r#"{a:1,b:2} | .a = .b | .a"#)? == "2"
+    assert jq_language(r#"[{a:1},{a:2}] | .[].a *= 3 | map(.a)"#)? == "[3,6]"
+    assert jq_language(r#"{x:false} | .x //= 5 | .x"#)? == "5"
+    assert jq_language("[1,2,3] | del(.[1])")? == "[1,3]"
+    assert jq_language(".items[1].name = 1")? == r#"{"items":[null,{"name":1}]}"#
+    assert (try jq_language(".[1000000] = 0")).is_err()
+    let ctx = JqBudget { slots: 249_995 }
+    assert (try jq_eval(mut ctx, .Null, "[[],[]] | .[][4] = true", 0)).is_err()
+    assert (try jq_eval(mut ctx, .Null, "try (.[4] = true) catch null", 0)).is_err()
+}
+
+test "jq interpolates streams, nested strings and escaped backslashes" {
+    assert jq_language(r#""\(1,2)\(3,4)""#)? == r#"["13","23","14","24"]"#
+    assert jq_language(r#""x\("hi" | ascii_upcase)y""#)? == r#""xHIy""#
+    assert jq_language(r#""\\(3)""#)? == r#""\\(3)""#
+    assert jq_language("[range(5;0;-2)]")? == "[5,3,1]"
+    assert jq_language("[range(1;3;0)]")? == "[]"
+    assert jq_language("[range(0;1;0.25)]")? == "[0,0.25,0.5,0.75]"
+}
+
+test "local functions and trapped errors restore the surrounding bindings" {
+    assert jq_language(r#"def plus($n): . + $n; 4 | plus(3)"#)? == "7"
+    assert jq_language("def apply(f): map(f); [2,3] | apply(. * 2)")? == "[4,6]"
+    assert jq_language(r#"1 as $x | def a: $x; 2 as $x | a"#)? == "1"
+    assert jq_language(r#"["2","bad","3"] | map(tonumber?)"#)? == "[2,3]"
+    assert jq_language(r#"try error({msg:"bad"}) catch .msg"#)? == r#""bad""#
+    assert jq_language(r#"1 as $x | try (2 as $x | error("bad")) catch $x"#)? == "1"
+    assert (try jq_language("def loop: loop; try loop catch 0")).is_err()
+    assert (try jq_language("def f: .; f(")).is_err()
+}

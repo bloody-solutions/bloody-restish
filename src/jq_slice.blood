@@ -29,3 +29,20 @@ priv fn jq_slice(v: std.json.Value, start: str, end: str) -> std.json.Value fail
     if a < b { for i in a..b { out.push(items.get(i).clone()) } }
     .List { items: move out }
 }
+
+priv fn jq_subscripts(mut ctx: JqBudget, input: std.json.Value, key: str, depth: u64) -> Vec<str> fails { Problem } {
+    let parts = jq_parts(key, ':')?
+    if parts.len() > 2 { fail jq_syntax() }
+    let keys: Vec<str> = []
+    for part in parts {
+        if part.is_empty() { keys.push(""); continue }
+        let values = jq_eval(mut ctx, input, part, depth)?
+        if parts.len() == 2 && values.len() != 1 { fail jq_syntax() }
+        for value in values {
+            if !value.is_number() && !(parts.len() == 1 && value.is_str()) { fail jq_syntax() }
+            keys.push(value.encode())
+        }
+    }
+    if parts.len() == 1 { return keys }
+    ["${keys[0]}:${keys[1]}"]
+}

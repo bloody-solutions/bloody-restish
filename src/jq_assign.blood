@@ -1,0 +1,86 @@
+namespace bloody_restish
+
+// Path components are string fields or integer indices. Null denotes [].
+priv struct JqChange {
+    path: Vec<std.json.Value> = [],
+    op: str,
+    expr: str,
+    value: std.json.Value = .Null,
+}
+
+priv fn jq_change_path(mut ctx: JqBudget, input: std.json.Value, s: str, depth: u64)
+    -> Vec<std.json.Value> fails { Problem }
+{
+    let keys: Vec<std.json.Value> = []
+    if s == "." { return [] }
+    if !s.starts_with(".") { fail jq_syntax() }
+    let i: u64 = 0
+    while i < s.len() {
+        let field = s.byte(i) == '.'
+        if field { i += 1 }
+        if i >= s.len() || keys.len()+depth > 48 { fail jq_syntax() }
+        if s.byte(i) == '[' {
+            let end = jq_skip(s, i)?
+            let part = s[i+1..end-1].trim()
+            if part.is_empty() { keys.push(.Null) }
+            else {
+                let values = jq_eval(mut ctx, input, part, depth)?
+                if values.len() != 1 || !(values[0].is_str() || values[0].as_i64().is_some()) { fail jq_syntax() }
+                keys.push(values[0].clone())
+            }
+            i = end
+        } else if field {
+            let start = i
+            if s.byte(i) == '"' { i = jq_skip(s, i)? }
+            else { while i < s.len() && jq_ident(s.byte(i)) { i += 1 } }
+            keys.push(.Str { value: jq_name(s[start..i].clone())? })
+        } else { fail jq_syntax() }
+    }
+    keys
+}
+
+priv fn jq_assign(mut ctx: JqBudget, input: std.json.Value, lhs: str, op: str, rhs: str, depth: u64)
+    -> Vec<std.json.Value> fails { Problem }
+{
+    let path = jq_change_path(mut ctx, input, lhs, depth)?
+    let change = JqChange { path, op: op.clone(), expr: rhs.clone() }
+    let choices: Vec<std.json.Value> = if op == "|=" { [.Null] } else { jq_eval(mut ctx, input, rhs, depth)? }
+    let out: Vec<std.json.Value> = []
+    for value in choices {
+        change.value = value.clone()
+        let updated = jq_apply(mut ctx, input, change, 0, depth)?
+        jq_emit(mut ctx, mut out, updated ?? .Null)?
+    }
+    out
+}
+
+priv fn jq_apply(mut ctx: JqBudget, node: std.json.Value, change: JqChange, i: u64, depth: u64)
+    -> Option<std.json.Value> fails { Problem }
+{
+    if i == change.path.len() {
+        let v = jq_leaf(mut ctx, node, change, depth+i)?
+        if v is .Some(value) {
+            ctx.bytes += value.encode().len()+16
+            if ctx.bytes > 128*1024*1024 { fail Problem { message: "jq result too large" } }
+        }
+        return v
+    }
+    let key = change.path[i]
+    if key.is_str() || (key.is_null() && node.is_object()) {
+        return .Some(jq_change_object(mut ctx, node, change, i, depth)?)
+    }
+    .Some(jq_change_list(mut ctx, node, change, i, depth)?)
+}
+
+priv fn jq_leaf(mut ctx: JqBudget, node: std.json.Value, change: JqChange, depth: u64)
+    -> Option<std.json.Value> fails { Problem }
+{
+    if change.op == "|=" {
+        let values = jq_eval(mut ctx, node, change.expr, depth)?
+        if values.is_empty() { return .None }
+        return .Some(values[0].clone())
+    }
+    if change.op == "=" { return .Some(change.value.clone()) }
+    if change.op == "//=" { return .Some(if jq_truthy(node) { node.clone() } else { change.value.clone() }) }
+    return .Some(jq_binary(node, change.op[0..1], change.value)?)
+}

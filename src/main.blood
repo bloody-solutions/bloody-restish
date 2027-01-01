@@ -36,9 +36,9 @@ pub fn main() -> u8 {
                 provide { http.DnsLookup, http.ClientFetch(cfg) } { execute_cli(opts)? }
             }
         } catch {
-            Problem { message } => {
+            Problem { message, exit_code } => {
                 std.sys.Stdio.eprintln("bloody-restish: ${std.text.escape_term_hazards(message)}")
-                2
+                exit_code
             },
             std.sys.IoError { kind, path } => {
                 std.sys.Stdio.eprintln("bloody-restish: ${std.text.escape_term_hazards(path)} $kind")

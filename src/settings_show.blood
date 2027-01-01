@@ -1,0 +1,72 @@
+namespace bloody_restish
+
+priv fn settings_mask(v: std.json.Value, parent: str = "") -> std.json.Value fails { Problem } {
+    if v is .List { items } {
+        let out = std.buf.new<std.json.Value>()
+        for i in 0..items.len() { out.push(settings_mask(items[i], parent)?) }
+        return .List { items: move out }
+    }
+    if v is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if parent == "params" || parent == "config" {
+                out.push(key, .Str { value: "***" })
+            } else if key is "headers" | "query" {
+                let list = std.buf.new<std.json.Value>()
+                for value in settings_fields(v, key, true)? { list.push(.Str { value: value.clone() }) }
+                out.push(key, .List { items: move list })
+            } else if key is "auth_profiles" | "auth" | "params" | "apis" | "profiles" | "plugins" | "config" | "cache" | "theme" {
+                out.push(key, settings_mask(values[i], key)?)
+            } else if setting_secret(key) {
+                out.push(key, .Str { value: "***" })
+            } else if values[i].is_object() || values[i].is_array() {
+                out.push(key, settings_mask(values[i], key)?)
+            } else if key == "base_url" && (try base_url(values[i].as_str() ?? "")).is_err() {
+                out.push(key, .Str { value: "***" })
+            } else if key is "type" | "max_size" | "base_url" || parent == "theme" {
+                out.push(key, values[i])
+            } else { out.push(key, .Str { value: "***" }) }
+        }
+        if parent.is_empty() && v.get_view("cache").is_none() { out.push("cache", body_object()) }
+        return out.finish()
+    }
+    if parent == "spec_files" && v.as_str() is .Some(path) && !path.contains("?") && !path.contains("@") {
+        return v.clone()
+    }
+    .Str { value: "***" }
+}
+
+priv fn settings_summary(v: std.json.Value, path: str) -> str fails { Problem } {
+    let size = setting_string(setting(v, "cache"), "max_size", "default")?
+    let theme = if v.get_view("theme").is_some() { "custom inline" } else { "built-in" }
+    let text = "Config file: $path\nCache max size: $size\nTheme: $theme\n"
+    for key in ["auth_profiles", "plugins", "apis"] {
+        let label = if key == "apis" { "APIs" } else if key == "plugins" { "Configured plugins" } else { "Auth profiles" }
+        let section = setting(v, key)
+        let names = settings_keys(section)?
+        if names.is_empty() {
+            text.push("$label: none")
+            if key == "apis" { text.push(" (run \"restish api connect <name> <url>\")") }
+        } else if key != "apis" {
+            text.push("$label: ${names.len()} (${std.text.join(names, ", ")})")
+        } else {
+            text.push("APIs: ${names.len()}")
+            for name in names {
+                let api = setting(section, name)
+                let base = setting_string(api, "base_url")?
+                let profiles = settings_keys(setting(api, "profiles"))?
+                let selected = if profiles.is_empty() { "default (implicit)" } else { std.text.join(profiles, ", ") }
+                let spec = if api.get_view("spec_files").is_some() { "configured" } else { "auto-discover" }
+                let auth = if profiles.is_empty() { "none" } else { "see redacted JSON" }
+                text.push("\n  $name\n    Base URL: $base\n    Spec: $spec\n    Profiles: $selected\n    Auth: $auth")
+            }
+        }
+        text.push("\n")
+    }
+    let result = ""
+    for line in text.split("\n") {
+        if !line.is_empty() { result.push("${std.text.escape_term_hazards(line)}\n") }
+    }
+    result
+}

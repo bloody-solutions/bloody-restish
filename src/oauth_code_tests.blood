@@ -38,7 +38,7 @@ priv layer OAuthBrowser.Fixture: OAuthBrowser {
 }
 
 test "the PKCE exchange isolates credentials and rejects conflicting options" {
-    provide { OAuthBrowser.Fixture, http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    provide { OAuthBrowser.Fixture, http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
         let opts = oauth_fixture()
         opts.oauth_authorize = "https://auth.test/authorize"
         opts.oauth_scope = "read write"
@@ -65,5 +65,36 @@ test "the PKCE exchange isolates credentials and rejects conflicting options" {
         assert sent.body is .Text { data } && data == "$prefix&code=test%2Bcode%3D&code_verifier=test_verifier"
         assert opts.headers.contains("Authorization: Bearer example")
         assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "public client refresh rotates credentials, retaining existing ones if omitted" {
+    provide { OAuthBrowser.Fixture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test,
+              std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        let start = oauth_public_fixture()
+        http.ClientStubCtrl.on_post("/token", 200,
+            r#"{"access_token":"initial","refresh_token":"private+code","token_type":"Bearer","expires_in":60}"#)
+        let first = start.clone()
+        oauth("https://api.test", mut first)?
+        std.sys.Clock.Test.advance(std.time.seconds(31))
+        for new_token in ["next", "last"] {
+            http.ClientStubCtrl.clear_routes()
+            let reply = "{\"access_token\":\"$new_token\",\"token_type\":\"Bearer\",\"expires_in\":60"
+            if new_token == "next" { reply.push(",\"refresh_token\":\"new+code\"") }
+            reply.push("}")
+            http.ClientStubCtrl.on_post("/token", 200, reply)
+            let client = start.clone()
+            oauth("https://api.test", mut client)?
+            assert client.headers == ["Authorization: Bearer $new_token"]
+            let requests = http.ClientStubCtrl.requests()
+            let last = requests[requests.len()-1]
+            let expect = if new_token == "next" { "private%2Bcode" } else { "new%2Bcode" }
+            assert last.body is .Text { data } && data == "grant_type=refresh_token&client_id=my+id%3A1&refresh_token=$expect"
+            std.sys.Clock.Test.advance(std.time.seconds(31))
+        }
+        let path = oauth_path(start, start.oauth_url, "https://api.test", "my+id%3A1")?
+        assert oauth_read(path)? is .Some(saved) && saved.refresh == "new+code"
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
     }
 }

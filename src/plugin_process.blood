@@ -1,7 +1,7 @@
 namespace bloody_restish
 
 // Only an explicit install can run a new binary. Never scan the current
-// directory or the shell's search path for executable plugins.
+// directory or the shell's search path to discover plugins automatically.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct Formatter {
@@ -31,9 +31,12 @@ priv fn plugin_file(name: str) -> str needs { std.sys.Env } fails { Problem } {
     std.path.join(plugin_directory()?, "$name.json")
 }
 
-priv fn fingerprint(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+priv fn fingerprint(path: str, pin: str = "") -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     if !std.path.is_abs(path) { fail Problem { message: "Expected an absolute plugin path" } }
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 128 * 1024 * 1024)?
+    if !pin.is_empty() && plugin_digest(pin)? != std.enc.hex_str(std.crypto.sha256(bytes)) {
+        fail Problem { message: "Local plugin SHA-256 mismatch" }
+    }
     std.enc.hex_str(std.hash.blake3(bytes))
 }
 

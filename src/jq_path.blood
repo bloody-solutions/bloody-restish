@@ -35,7 +35,7 @@ priv fn jq_iter(mut ctx: JqBudget, mut out: Vec<std.json.Value>, v: std.json.Val
     }
 }
 
-priv fn jq_path(mut ctx: JqBudget, move values: Vec<std.json.Value>, s: str) -> Vec<std.json.Value> fails { Problem } {
+priv fn jq_path(mut ctx: JqBudget, move values: Vec<std.json.Value>, s: str, input: std.json.Value, depth: u64) -> Vec<std.json.Value> fails { Problem } {
     let i: u64 = 0
     while i < s.len() {
         let field = s.byte(i) == '.'
@@ -65,15 +65,19 @@ priv fn jq_path(mut ctx: JqBudget, move values: Vec<std.json.Value>, s: str) -> 
         let optional = i < s.len() && s.byte(i) == '?'
         if optional { i += 1 }
         let out: Vec<std.json.Value> = []
+        let keys: Vec<str> = if bracket && !key.is_empty() { jq_subscripts(mut ctx, input, key, depth)? }
+            else { [key.clone()] }
         for v in values {
             if bracket && key.is_empty() {
                 if optional && !v.is_object() && !v.is_array() { continue }
                 jq_iter(mut ctx, mut out, v)?
             } else {
-                let item = if bracket { try jq_index(v, key) } else { try jq_lookup(v, key) }
-                match move item {
-                    .Ok(value) => jq_emit(mut ctx, mut out, move value)?,
-                    .Err(err) => { if !optional { fail err } },
+                for sub in keys {
+                    let item = if bracket { try jq_index(v, sub) } else { try jq_lookup(v, sub) }
+                    match move item {
+                        .Ok(value) => jq_emit(mut ctx, mut out, move value)?,
+                        .Err(err) => { if !optional { fail err } },
+                    }
                 }
             }
         }

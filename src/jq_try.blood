@@ -1,0 +1,45 @@
+namespace bloody_restish
+
+// Keep failure of budget checks and invalid syntax distinct from a
+// recoverable conversion, type, or user-raised error.
+priv fn jq_try(mut ctx: JqBudget, input: std.json.Value, s: str, depth: u64)
+    -> Vec<std.json.Value> fails { Problem }
+{
+    let optional = !jq_keyword(s, 0, "try")
+    let start: u64 = if optional { 0 } else { 3 }
+    let i = start
+    let end = if optional { s.len()-1 } else { s.len() }
+    let fallback = "empty"
+    while !optional && i < s.len() {
+        let c = s.byte(i)
+        if c is '"' | '[' | '(' | '{' { i = jq_skip(s, i)?; continue }
+        if jq_keyword(s, i, "catch") {
+            end = i
+            fallback = s[i+5..s.len()].trim().clone()
+            if fallback.is_empty() { fail jq_syntax() }
+            break
+        }
+        i += 1
+    }
+    if end <= start { fail jq_syntax() }
+    let previous = ctx.error.clone()
+    ctx.error = .None
+    let evaluated = try jq_eval(mut ctx, input, s[start..end], depth)
+    let raised = ctx.error.clone()
+    ctx.error = move previous
+    match move evaluated {
+        .Ok(values) => values,
+        .Err(reason) => {
+            if reason.message == jq_syntax().message || reason.message == "Unbound jq variable" ||
+                reason.message.contains("too complex") || reason.message.contains("too large") { fail reason }
+            let err = raised ?? std.json.Value.Str { value: reason.message.clone() }
+            jq_eval(mut ctx, err, fallback, depth)?
+        },
+    }
+}
+
+priv fn jq_error(mut ctx: JqBudget, value: std.json.Value) -> Vec<std.json.Value> fails { Problem } {
+    if value.is_null() { return [] }
+    ctx.error = .Some(value.clone())
+    fail Problem { message: "jq error" }
+}

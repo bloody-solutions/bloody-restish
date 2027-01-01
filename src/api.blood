@@ -32,6 +32,7 @@ fn api(opts: Options) -> u8
     let path = file_for(name)?
     if words.len() == 3 && words[1] == "remove" {
         clear_profiles(name)?
+        oauth_logout(name, "", true)?
         let bindings = auth_path(name)?
         if std.sys.Fs.exists(bindings)? { std.sys.Fs.remove(bindings)? }
         std.sys.Fs.remove(path)?

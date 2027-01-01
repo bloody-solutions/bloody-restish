@@ -1,6 +1,6 @@
 namespace bloody_restish
 
-pub struct Problem { pub message: str }
+pub struct Problem { pub message: str, pub exit_code: u8 = 2 }
 
 struct Options {
     words: Vec<str> = [],
@@ -21,6 +21,7 @@ struct Options {
     checks: Vec<Expectation> = [],
     ca_cert: str = "",
     plugin_id: str = "",
+    plugin_sha256: str = "",
     loader: str = "",
     warn_days: u64 = 0,
     client_cert: str = "",
@@ -57,6 +58,7 @@ struct Options {
     no_follow: bool = false,
     no_cache: bool = false,
     cache: bool = false,
+    cache_max_bytes: u64 = 33_554_432,
     retry_explicit: bool = false,
     retries: u64 = 2,
     columns: str = "",
@@ -70,6 +72,13 @@ struct Options {
     oauth_id: str = "",
     oauth_secret: str = "",
     oauth_scope: str = "",
+    oauth_record: str = "",
+    oauth_profile: str = "",
+    oauth_cache: str = "",
+    oauth_no_cache: bool = false,
+    all_profiles: bool = false,
+    oauth_params: Vec<str> = [],
+    oauth_method: str = "",
 }
 
 fn parse_timeout(value: str) -> u64 fails { Problem } {

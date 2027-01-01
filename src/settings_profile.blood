@@ -1,0 +1,94 @@
+namespace bloody_restish
+
+// Resolve aliases only on a complete segment. URL matching uses the
+// longest normalised base and never a host or path prefix alone.
+priv fn settings_match(apis: std.json.Value, raw: str) -> (str, bool) fails { Problem } {
+    let lower = std.text.ascii_lower_str(raw)
+    let uri = lower.starts_with("https://") || lower.starts_with("http://")
+    let target = if uri { url_for(raw)? } else { raw.clone() }
+    let name = ""
+    let longest: u64 = 0
+    let ambiguous = false
+    for key in settings_keys(apis)? {
+        if !valid_name(key) { continue }
+        if !uri {
+            if target == key || target.starts_with("$key/") || target.starts_with("$key?") {
+                return (key.clone(), false)
+            }
+            continue
+        }
+        let item = setting(apis, key)
+        let base = setting_string(item, "base_url")?
+        if !base.contains("://") { continue }
+        let prefix = base_url(base)?
+        if target != prefix && !target.starts_with("$prefix/") && !target.starts_with("$prefix?") { continue }
+        if prefix.len() == longest { ambiguous = true }
+        if prefix.len() > longest { name = key.clone(); longest = prefix.len(); ambiguous = false }
+    }
+    if ambiguous { fail Problem { message: "Ambiguous Restish API base URL" } }
+    (name, uri)
+}
+
+priv fn settings_profile(mut opts: Options, doc: std.json.Value) needs { std.sys.Env } fails { Problem } {
+    let method = verb(opts.words[0]).is_some()
+    let pos: u64 = if method { 1 } else { 0 }
+    // A standalone name can be a named OpenAPI operation or plugin.
+    if pos >= opts.words.len() || (!method && valid_name(opts.words[0])) { return }
+    let target = opts.words[pos].clone()
+    let apis = setting(doc, "apis")
+    let (name, literal) = settings_match(apis, target)?
+    if name.is_empty() { return }
+    let entry = setting(apis, name)
+    let profiles = setting(entry, "profiles")
+    let key = if opts.profile.is_empty() { std.sys.Env.var_non_empty("RSH_PROFILE") ?? "default" }
+              else { opts.profile.clone() }
+    if !profiles.is_object() || (key != "default" && profiles.get_view(key).is_none()) {
+        fail Problem { message: "Unknown Restish API profile", exit_code: 1 }
+    }
+    let profile = setting(profiles, key)
+    let fallback = setting_string(entry, "base_url")?
+    let base = setting_string(profile, "base_url", fallback)?
+    if !base.contains("://") { fail Problem { message: "Restish API needs an absolute base URL" } }
+    let prefix = base_url(base)?
+    if literal {
+        let bad = Problem { message: "Cannot apply a Restish profile across origins" }
+        let root = std.url.parse(prefix) catch { _ => fail bad }
+        let actual = std.url.parse(target) catch { _ => fail bad }
+        if root.origin() != actual.origin() { fail bad }
+    } else {
+        let full = url_for("$prefix${target[name.len()..target.len()]}")?
+        if full != prefix && !full.starts_with("$prefix/") && !full.starts_with("$prefix?") {
+            fail Problem { message: "Request leaves the configured base path" }
+        }
+        opts.words[pos] = move full
+    }
+    if !opts.server.is_empty() {
+        let current = url_for(opts.words[pos])?
+        if override_server(current, opts.server)? != current {
+            fail Problem { message: "Cannot apply a Restish profile across origins" }
+        }
+    }
+    settings_apply(mut opts, profile)?
+    opts.oauth_profile = if key == "default" { "" } else { key.clone() }
+    opts.profile = ""
+}
+
+priv fn settings_apply(mut opts: Options, profile: std.json.Value) fails { Problem } {
+    for name in settings_keys(profile)? {
+        if !(name is "base_url" | "headers" | "query") {
+            fail Problem { message: "Unsupported Restish profile. Only base_url, headers and query are supported" }
+        }
+    }
+    let explicit: Set<str> = Set.new()
+    for header in opts.headers {
+        let key = header[0..(header.find(":") ?? header.len())].trim()
+        let _ = explicit.insert(std.text.ascii_lower_str(key))
+    }
+    for header in settings_fields(profile, "headers")? {
+        let key = header[0..(header.find(":") ?? header.len())].trim()
+        if !explicit.contains(std.text.ascii_lower_str(key)) { opts.headers.push(header.clone()) }
+    }
+    let params = settings_fields(profile, "query")?
+    for arg in opts.query { params.push(arg.clone()) }
+    opts.query = move params
+}

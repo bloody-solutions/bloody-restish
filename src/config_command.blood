@@ -1,0 +1,57 @@
+namespace bloody_restish
+
+fn config_command(opts: Options) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let w = opts.words
+    if w.len() == 1 || opts.help {
+        std.sys.Stdio.write_out("config path | show [-o json] | set 'cache.max_size: 500MB' [--rsh-config FILE]\n")?
+        return 0
+    }
+    let path = config_path(opts)?
+    if w.len() == 2 && w[1] == "path" {
+        std.sys.Stdio.write_out("${std.text.escape_term_hazards(path)}\n")?
+        return 0
+    }
+    let (current, source) = settings_load(path)?
+    if w.len() == 2 && w[1] == "show" {
+        if settings_native(current) {
+            let value = std.json.encode(checked_defaults(current.encode())?)
+            std.sys.Stdio.write_out("$value\n")?
+            return 0
+        }
+        let masked = settings_mask(current)?
+        if opts.output == "json" {
+            let text = std.json.format_pretty(masked.encode()) ?? masked.encode()
+            std.sys.Stdio.write_out("$text\n")?
+        } else if opts.output.is_empty() {
+            std.sys.Stdio.write_out(settings_summary(masked, path)?)?
+        } else { fail Problem { message: "Use config show -o json for structured output" } }
+        return 0
+    }
+    if w.len() < 3 || w[1] != "set" { fail Problem { message: "Use config path, show or set FIELDS" } }
+    let fields = w.slice(2, w.len())
+    let patch = settings_json(shorthand(fields)?)?
+    let native = settings_native(current) || settings_native(patch)
+    if native && !std.sys.Fs.exists(path)? && opts.config.is_empty() && std.sys.Env.var_non_empty("RSH_CONFIG").is_none() {
+        path = std.path.join(directory()?, "settings/defaults.json")
+    }
+    if native && !settings_native(current) && std.sys.Fs.exists(path)? {
+        fail Problem { message: "Select a separate Blood defaults file with --rsh-config" }
+    }
+    let updated = edit_fields(current.encode(), fields)?
+    let encoded = if native {
+        std.json.encode(checked_defaults(updated)?)
+    } else {
+        settings_patch(settings_json(updated)?, patch)?
+        settings_preserve(source, current, patch, updated)?
+    }
+    let dir = std.path.parent(path) catch { _ => fail Problem { message: "Invalid configuration path" } }
+    std.sys.Fs.make_dir_all(dir)?
+    // Fs.write uses an exclusive temporary, mode 0600 for new files and a
+    // durable atomic rename. Do not widen a shared config's permissions.
+    if !encoded.ends_with("\n") { encoded.push("\n") }
+    if encoded.len() > 1024 * 1024 { fail Problem { message: "Configuration exceeds 1 MiB" } }
+    std.sys.Fs.write(path, std.bytes.of_str(encoded))?
+    if !native && !opts.silent { std.sys.Stdio.write_out("Wrote config: ${std.text.escape_term_hazards(path)}\n")? }
+    0
+}

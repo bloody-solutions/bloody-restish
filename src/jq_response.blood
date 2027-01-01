@@ -5,6 +5,9 @@ priv fn is_jq(filter: str, lang: str) -> bool {
     if lang == "jq" { return true }
     let s = filter.trim()
     if s.starts_with(".") || s.starts_with("(") || s.starts_with("[.") || s.starts_with("{") { return true }
+    if jq_keyword(s, 0, "def") || jq_keyword(s, 0, "try") { return true }
+    if jq_keyword(s, 0, "if") || jq_keyword(s, 0, "reduce") || jq_keyword(s, 0, "foreach") ||
+       (s.contains(" as ") && s.contains("$") && s.contains("|")) { return true }
     let name = s[0..(s.find("(") ?? s.len())].trim()
     name is "keys" | "keys_unsorted" | "length" | "type" | "map" | "select" | "has" | "tojson" | "tostring" |
         "any" | "all" | "empty" | "values" | "contains" | "first" | "last"

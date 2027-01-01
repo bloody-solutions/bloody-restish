@@ -1,0 +1,99 @@
+namespace bloody_restish
+
+priv fn plugin_bin(digest: str) -> str needs { std.sys.Env } fails { Problem } {
+    let suffix = if std.os.target() is .Windows { ".exe" } else { "" }
+    std.path.join(std.path.join(plugin_directory()?, "bin"), "$digest$suffix")
+}
+
+// Pin the extracted executable separately from the compressed transport.
+// A new version gets a new name, leaving existing registrations intact on failure.
+priv fn plugin_stage(path: str, bytes: [u8], digest: str) -> bool
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError }
+{
+    let bad = Problem { message: "Unsafe or modified plugin installation path" }
+    let parent = std.path.join(plugin_directory()?, "bin")
+    for dir in [directory()?, plugin_directory()?, parent] {
+        std.sys.Fs.make_dir_all(dir)?
+        let meta = std.sys.Fs.lstat(dir)?
+        if !(meta.kind is .Dir) || (meta.mode & 18) != 0 { fail bad }
+    }
+    if std.sys.Fs.exists(path)? {
+        if fingerprint(path)? != digest { fail bad }
+        return false
+    }
+    // Exclusive create, mode 0700. A concurrent installer cannot overwrite it.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 448)?
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    std.sys.Fs.close(move fd)?
+    if fingerprint(path)? != digest { fail bad }
+    true
+}
+
+// Only delete a managed binary once no registration points to it.
+// Unexpected registry or filesystem errors leave it in place.
+priv fn plugin_prune(path: str, digest: str) needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if digest.len() != 64 || plugin_digest(digest)? != digest || path != plugin_bin(digest)? { return }
+    for dir in [directory()?, plugin_directory()?, std.path.join(plugin_directory()?, "bin")] {
+        if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { return }
+    }
+    for name in plugin_names()? { if read_plugin(name)?.path == path { return } }
+    if fingerprint(path)? == digest { std.sys.Fs.remove(path)? }
+}
+
+priv fn plugin_remove(name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let record: Option<Formatter> = try read_plugin(name)
+    std.sys.Fs.remove(plugin_file(name)?)?
+    if record is .Some(entry) { plugin_cleanup(entry) }
+}
+
+priv fn plugin_remote_install(opts: Options, source: str, name: str, pin: str)
+    needs { http.Client, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError }
+{
+    if !opts.yes { fail Problem { message: "Remote plugins run with your permissions. Use --yes only for a trusted source" } }
+    let asset = plugin_source(opts, source, name, pin)?
+    let bytes = plugin_download(asset.url, 64 * 1024 * 1024, asset.url.starts_with("https://github.com/"), opts.timeout_ms)?
+    let image = plugin_unpack(asset, move bytes)?
+    let digest = std.enc.hex_str(std.hash.blake3(image.data))
+    let path = plugin_bin(digest)?
+    let created = plugin_stage(path, image.data, digest)?
+    errdefer { if created { let _: Option<()> = try plugin_prune(path, digest) } }
+    let raw = run_plugin(path, "--rsh-plugin-manifest", [])?
+    plugin_register_remote(path, digest, image.name, raw)?
+}
+
+priv fn plugin_register_remote(path: str, digest: str, name: str, raw: [u8])
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError }
+{
+    let m = decode_manifest(raw)?
+    let declared = plugin_field(m, "name")
+    if !name.is_empty() && declared != name { fail Problem { message: "Plugin manifest name mismatch" } }
+    if fingerprint(path)? != digest { fail Problem { message: "Plugin changed during installation" } }
+    let old: Option<Formatter> = try read_plugin(declared)
+    register_plugin(m, path, digest)?
+    if old is .Some(entry) && entry.path != path { plugin_cleanup(entry) }
+}
+
+priv fn plugin_cleanup(entry: Formatter) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let result: Option<()> = try plugin_prune(entry.path, entry.digest)
+    if result.is_none() {
+        std.sys.Stdio.eprintln("warning: could not clean up the previous plugin binary")
+    }
+}
+
+// PATH lookup is explicit and skips empty or relative search directories.
+priv fn plugin_local_path(source: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if source.starts_with("restish-") && !source.contains("/") && !source.contains("\\") {
+        let _ = plugin_source_name(source)?
+        for dir in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
+            if !std.path.is_abs(dir) { continue }
+            let candidate = std.path.join(dir, source)
+            if std.sys.Fs.exists(candidate)? { return candidate }
+        }
+        fail Problem { message: "Plugin not on PATH. Use ./restish-NAME for a local file" }
+    }
+    std.sys.Fs.resolve(source)?
+}

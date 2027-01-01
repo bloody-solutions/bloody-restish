@@ -52,7 +52,7 @@ priv fn serve_mcp(api: Connection, timeout: u64)
         if move event is .CallTool(call) {
             let result = match try mcp_call(api, plans, call, timeout) {
                 .Ok(text) => mcp.Tool.Result.text(move text),
-                .Err(Problem { message }) => mcp.Tool.Result.error(move message),
+                .Err(Problem { message, .. }) => mcp.Tool.Result.error(move message),
             }
             let _ = session.reply_tool(call.id, move result)
         }

@@ -14,7 +14,10 @@ priv fn jq_skip(s: str, pos: u64, depth: u64 = 0) -> u64 fails { Problem } {
         let c = s.byte(i)
         if c == end { return i+1 }
         if end == '"' {
-            if c == '\\' { i += 1 }
+            if c == '\\' {
+                if i+1 < s.len() && s.byte(i+1) == '(' { i = jq_skip(s, i+1, depth+1)?; continue }
+                i += 1
+            }
         } else if c is '"' | '(' | '[' | '{' {
             i = jq_skip(s, i, depth+1)?
             continue
@@ -31,6 +34,7 @@ priv fn jq_parts(s: str, delim: u8) -> Vec<str> fails { Problem } {
     while i < s.len() {
         let c = s.byte(i)
         if c is '"' | '(' | '[' | '{' { i = jq_skip(s, i)?; continue }
+        if jq_keyword(s, i, "if") { i = jq_branch(s, i+2, 1)?.pos+3; continue }
         if c == delim { parts.push(s[start..i].trim().clone()); start = i+1 }
         i += 1
     }
@@ -48,22 +52,26 @@ priv fn jq_operator(s: str) -> JqOp fails { Problem } {
         let c = s.byte(i)
         if c is ' ' | '\n' | '\t' | '\r' { i += 1; continue }
         if c is '"' | '(' | '[' | '{' { i = jq_skip(s, i)?; unary = false; continue }
+        if jq_keyword(s, i, "if") { i = jq_branch(s, i+2, 1)?.pos+3; unary = false; continue }
         if c is ')' | ']' | '}' { fail jq_syntax() }
         let next: u8 = if i+1 < s.len() { s.byte(i+1) } else { 0 }
         let width: u64 = 1
         let priority: u64 = 99
-        if c == '|' { priority = 1 }
+        if c == '/' && next == '/' && i+2 < s.len() && s.byte(i+2) == '=' { priority = 3; width = 3 }
+        else if (c is '+' | '-' | '*' | '/' | '%' | '|') && next == '=' { priority = 3; width = 2 }
+        else if c == '=' && next != '=' { priority = 3 }
+        else if c == '|' { return JqOp { pos: i, symbol: "|", priority: 1 } }
         else if c == ',' { priority = 2 }
-        else if c == '/' && next == '/' { priority = 3; width = 2 }
+        else if c == '/' && next == '/' { priority = 4; width = 2 }
         else if (c is 'a' | 'o') && i > 0 && s.byte(i-1) == ' ' {
-            if s[i..s.len()].starts_with("or ") { priority = 4; width = 2 }
-            if s[i..s.len()].starts_with("and ") { priority = 5; width = 3 }
+            if s[i..s.len()].starts_with("or ") { priority = 5; width = 2 }
+            if s[i..s.len()].starts_with("and ") { priority = 6; width = 3 }
         } else if c is '!' | '=' | '<' | '>' {
-            priority = 6
+            priority = 7
             if next == '=' { width = 2 } else if c is '!' | '=' { fail jq_syntax() }
         } else if (c is '+' | '-') && !unary {
-            if !(i >= 2 && (s.byte(i-1) is 'e' | 'E') && std.text.is_ascii_digit(s.byte(i-2))) { priority = 7 }
-        } else if c is '/' | '%' | '*' { priority = 8 }
+            if !(i >= 2 && (s.byte(i-1) is 'e' | 'E') && std.text.is_ascii_digit(s.byte(i-2))) { priority = 8 }
+        } else if c is '/' | '%' | '*' { priority = 9 }
         if priority < 99 && priority <= op.priority {
             op = JqOp { pos: i, symbol: s[i..i+width].clone(), priority }
         }

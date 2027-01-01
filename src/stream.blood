@@ -9,7 +9,7 @@ priv fn stream_read(mut body: http.BodyHandle) -> http.ClientBodyChunk
 }
 
 fn stream_request(req: http.ClientRequest, opts: Options) -> u8
-    needs { http.Client, std.sys.Stdio } fails { Problem, std.sys.IoError }
+    needs { http.Client, std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError }
 {
     if !opts.collect && !(opts.output is "" | "ndjson" | "lines") {
         fail Problem { message: "Choose -o ndjson or -o lines for live output, or use --rsh-collect" }
@@ -32,6 +32,7 @@ fn stream_request(req: http.ClientRequest, opts: Options) -> u8
     let (status, headers, body) = opened.into_parts()
     defer http.Client.close_body_quiet(move body)
     let resp = http.ClientResponse { status, headers, method: req.method, url: req.url.clone() }
+    if status == 401 { reject_access(req, opts)? }
     if opts.verbose { std.sys.Stdio.eprintln("< HTTP $status") }
     if (opts.include || req.method is .Head) && !opts.silent { render(resp, "", "raw", true)? }
     if req.method is .Head { return status_code(status, opts.ignore_status) }

@@ -31,6 +31,9 @@ test "explicit registration preserves command options without shadowing built-in
         assert opts.words == ["greet", "--who", "Ada", "-f", "-h", "--", "--rsh-status"]
         assert plugin_options(["--follow", "get", "greet"])?.plugin_id.is_empty()
         assert plugin_options(["--rsh-profile", "test", "greet"])?.plugin_id == "probe"
+        assert plugin_options(["--no-oauth-cache", "greet"])?.plugin_id == "probe"
+        let flags = plugin_options(["greet", "--all-profiles", "--no-oauth-cache", "ok"])?
+        assert flags.all_profiles && flags.oauth_no_cache && flags.words == ["greet", "ok"]
         assert plugin_path("probe", "tls-signer")? == "/trusted"
         let unsupported: Option<str> = try plugin_path("probe", "loader")
         assert unsupported.is_none()

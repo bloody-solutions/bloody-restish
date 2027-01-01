@@ -2,9 +2,13 @@ namespace bloody_restish
 
 fn auth_command(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { Problem, std.sys.IoError } {
-    let usage = Problem { message: "Use api auth inspect NAME, add NAME SCHEME --token-env ENV or remove NAME SCHEME" }
+    let usage = Problem { message: "Use api auth inspect NAME, add NAME SCHEME --token-env ENV remove NAME SCHEME or logout NAME" }
     let words = opts.words
     if words.len() < 4 || words.len() > 5 { fail usage }
+    if words[2] == "logout" && words.len() == 4 {
+        oauth_logout(words[3], opts.profile, opts.all_profiles)?
+        return 0
+    }
     let api = load_api(words[3])?
     let path = auth_path(words[3])?
     let records = auth_read(path)?

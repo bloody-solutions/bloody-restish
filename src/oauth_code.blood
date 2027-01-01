@@ -48,7 +48,7 @@ layer OAuthBrowser.Loopback: OAuthBrowser
     fn authorise(url: str, form: str, timeout: u64) -> (str, str, str) fails { Problem } {
         pkce_start(url, form, timeout) catch {
             std.sys.IoError { .. } => fail Problem { message: "OAuth loopback listener failed" },
-            Problem { message } => fail Problem { message },
+            Problem { message, exit_code } => fail Problem { message, exit_code },
         }
     }
 }

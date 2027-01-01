@@ -47,11 +47,11 @@ test "compressed responses obey the decoded size limit and corruption never trig
         assert zipped.len() < req.max_response_bytes
         encoded_reply("gzip", move zipped)?
         let limited = try retry_send(req, Options {})
-        assert limited is .Err(Problem { message }) && message == "Response exceeds 128 bytes"
+        assert limited is .Err(Problem { message, .. }) && message == "Response exceeds 128 bytes"
         for scheme in ["gzip", "gzip, deflate", "zstd", "deflate"] {
             encoded_reply(scheme, [1, 2, 3])?
             let corrupt = try retry_send(req, Options {})
-            assert corrupt is .Err(Problem { message }) && message == "Failed to decode the HTTP response"
+            assert corrupt is .Err(Problem { message, .. }) && message == "Failed to decode the HTTP response"
         }
         assert http.ClientStubCtrl.request_count() == 5 && http.ClientStubCtrl.open_body_count() == 0
     }

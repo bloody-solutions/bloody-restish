@@ -34,18 +34,29 @@ priv fn oauth_post(url: str, move form: str, timeout: u64, basic: str = "") -> h
     request(.Post, url, settings, .Text { data: move form })?.with_max_response_bytes(65_536)
 }
 
-fn oauth(target: str, mut opts: Options)
-    needs { OAuthBrowser, std.sys.Env, http.Client, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+fn oauth(target: str, mut opts: Options, force: bool = false)
+    needs { OAuthBrowser, std.sys.Env, std.sys.Fs, http.Client, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    oauth_apply(target, mut opts, force) catch {
+        std.sys.IoError { .. } => fail Problem { message: "Failed to read or update private OAuth storage" },
+        Problem { message, exit_code } => fail Problem { message, exit_code },
+    }
+}
+
+priv fn oauth_apply(target: str, mut opts: Options, force: bool)
+    needs { OAuthBrowser, std.sys.Env, std.sys.Fs, http.Client, std.sys.Stdio, std.sys.Clock }
+    fails { Problem, std.sys.IoError } {
+    if !oauth_requested(opts) { return }
     let device = !opts.oauth_device.is_empty()
     let pkce = !opts.oauth_authorize.is_empty()
     let confidential = !opts.oauth_secret.is_empty()
-    if !pkce && !device && !confidential && opts.oauth_url.is_empty() && opts.oauth_id.is_empty() && opts.oauth_scope.is_empty() {
-        return
-    }
     let invalid = if pkce { device || confidential } else { device == confidential }
     if opts.oauth_url.is_empty() || opts.oauth_id.is_empty() || invalid {
         fail Problem { message: "Use --oauth-token-url and --oauth-client-id-env with one of --oauth-authorize-url, --oauth-device-url or --oauth-client-secret-env" }
     }
+    if !opts.oauth_method.is_empty() && (!confidential || !(opts.oauth_method is "client_secret_post" | "client_secret_basic")) {
+        fail Problem { message: "Use client_secret_basic or client_secret_post with client credentials" }
+    }
+    if !opts.oauth_cache.is_empty() && opts.oauth_no_cache { fail Problem { message: "Conflicting OAuth cache options" } }
     let endpoint = url_for(opts.oauth_url)?
     let resource = request(.Get, target, opts, .Empty)?
     if !opts.oauth_url.contains("://") || !endpoint.starts_with("https://") || !resource.url.starts_with("https://") {
@@ -54,28 +65,28 @@ fn oauth(target: str, mut opts: Options)
     if resource.headers.contains("Authorization") {
         fail Problem { message: "Cannot combine OAuth and an existing Authorization header" }
     }
-
-    // RFC 6749 sections 2.3.1 and 4.4.2. Encode each component before joining.
+    let api = std.url.parse(resource.url) catch { _ => fail Problem { message: "Invalid OAuth API URL" } }
     let id = oauth_field(endpoint, opts.oauth_id)?
-    let form = if pkce || device { "client_id=$id" } else { "grant_type=client_credentials" }
-    if !opts.oauth_scope.is_empty() {
-        form.push("&scope=")
-        std.url.encode_form(mut form, opts.oauth_scope)
+    let secret = if confidential { oauth_field(endpoint, opts.oauth_secret)? } else { "" }
+    let extra = oauth_extra(opts)?
+    let path = oauth_path(opts, endpoint, api.origin(), id)?
+    opts.oauth_record = path.clone()
+    let client = OAuthClient { endpoint, id, secret }
+    let cached = oauth_read(path)?
+    if cached is .Some(saved) {
+        if !force && (saved.expiry == 0 || saved.expiry > std.time.wall_ns()/1_000_000_000 + 30) {
+            opts.headers.push("Authorization: Bearer ${saved.access}")
+            return
+        }
+        if !confidential && !saved.refresh.is_empty() {
+            if oauth_refresh(opts, client, path, saved.refresh)? is .Some(updated) {
+                opts.headers.push("Authorization: Bearer $updated")
+                return
+            }
+        } else { std.sys.Fs.remove(path)? }
     }
-    // OAuth requests never inherit API headers, query options, cache or diagnostics.
-    let resp = if pkce {
-        pkce_grant(opts, endpoint, id, move form)?
-    } else if device {
-        device_grant(opts, endpoint, id, move form)?
-    } else {
-        let secret = oauth_field(endpoint, opts.oauth_secret)?
-        let basic = std.enc.base64_str("$id:$secret", .Standard)
-        let req = oauth_post(endpoint, move form, opts.timeout_ms, basic)?
-        send(req, false) catch { Problem { .. } => fail Problem { message: "OAuth token request failed" } }
-    }
-    if resp.status != 200 { fail Problem { message: "OAuth token request returned HTTP ${resp.status}" } }
-    let invalid = Problem { message: "Invalid OAuth bearer token response" }
-    let token = resp.json<OAuthToken>() catch { _ => fail invalid }
-    if !std.text.eq_ignore_ascii_case(token.token_type, "Bearer") || !bearer_token(token.access_token) { fail invalid }
-    opts.headers.push("Authorization: Bearer ${token.access_token}")
+    let resp = oauth_grant(opts, client, extra)?
+    let token = oauth_token(resp, path, "")?
+    oauth_write(path, token)?
+    opts.headers.push("Authorization: Bearer ${token.access}")
 }
