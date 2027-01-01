@@ -1,0 +1,5 @@
+title = Bloody Restish
+repo = https://github.com/bloody-solutions/bloody-restish
+base = https://bloody-solutions.github.io/bloody-restish
+include = FILTERS.md, plugins/README.md, plugins/redact/README.md, plugins/pkcs11/README.md, tls/README.md, bench/README.md
+description = Call APIs, turn OpenAPI operations into shell commands and check JSON responses in scripts.
