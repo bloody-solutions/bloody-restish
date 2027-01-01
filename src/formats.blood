@@ -1,0 +1,78 @@
+namespace bloody_restish
+
+// Keep integers exact through the full CBOR major type 0 and 1 range.
+priv fn cbor_number(mut encoder: cbor.Encoder, value: std.json.Value, text: str) fails { Problem } {
+    if value.as_u64() is .Some(n) { encoder.u64(n); return }
+    if value.as_i64() is .Some(n) { encoder.i64(n); return }
+    if text == "-18446744073709551616" { encoder.neg(std.u64.MAX); return }
+    let n: u64 = if text.starts_with("-") { std.num.parse_u64(text[1..text.len()]) ?? 0 } else { 0 }
+    if n > 0 {
+        encoder.neg(n - 1)
+        return
+    }
+    if (text.contains(".") || text.contains("e") || text.contains("E")) && value.as_f64() is .Some(n) {
+        encoder.f64(n)
+        return
+    }
+    fail Problem { message: "Number outside the supported CBOR range" }
+}
+
+priv fn cbor_item(mut encoder: cbor.Encoder, item: std.json.Value) fails { Problem } {
+    match item {
+        .Null => encoder.null(),
+        .Bool { value } => encoder.bool(value),
+        .Number { value } => cbor_number(mut encoder, item, value.text)?,
+        .Str { value } => encoder.text(value),
+        .List { items } => {
+            encoder.array(items.len())
+            for i in 0..items.len() { cbor_item(mut encoder, items.get(i))? }
+        },
+        .Object { keys, values } => {
+            encoder.map(keys.len())
+            for i in 0..keys.len() {
+                encoder.text(keys.get(i))
+                cbor_item(mut encoder, values.get(i))?
+            }
+        },
+    }
+}
+
+fn cbor_encode(value: std.json.Value) -> Vec<u8> fails { Problem } {
+    let encoder = cbor.Encoder.new()
+    cbor_item(mut encoder, value)?
+    encoder.finish()
+}
+
+priv fn cbor_limits() -> cbor.Options {
+    cbor.Options { max_depth: 64, max_items: 500_000, reject_duplicate_keys: true }
+}
+
+priv fn is_cbor(mime: str) -> bool { mime == "application/cbor" || mime.ends_with("+cbor") }
+
+fn cbor_decode(data: [u8]) -> std.json.Value fails { Problem } {
+    let item = cbor.decode_with(data, cbor_limits()) catch { _ => fail Problem { message: "Invalid or oversized CBOR" } }
+    csv_json(item) catch { _ => fail Problem { message: "Cannot represent this CBOR value as JSON" } }
+}
+
+priv fn media_type(resp: http.ClientResponse) -> str {
+    let raw = resp.header("Content-Type") ?? ""
+    let stop = raw.find(";") ?? raw.len()
+    std.text.ascii_lower_str(raw[0..stop].trim())
+}
+
+priv fn response_value(resp: http.ClientResponse) -> std.json.Value fails { Problem } {
+    let mime = media_type(resp)
+    if is_cbor(mime) { return cbor_decode(resp.bytes())? }
+    let text = response_text(resp)?
+    if mime == "text/csv" { return csv_decode(text)? }
+    if (mime is "application/yaml" | "application/x-yaml" | "text/yaml" | "text/x-yaml") || mime.ends_with("+yaml") {
+        let invalid = Problem { message: "Invalid YAML response" }
+        let doc = yaml.Doc.parse(text, yaml.Options { max_depth: 96, validate_aliases: true }) catch { _ => fail invalid }
+        let .Some(root) = doc.root_id() else { return .Null }
+        let out = std.bytes.Bytes.new()
+        let aliases: u64 = 1024
+        yaml_node(doc, root, mut out, mut aliases, 0)?
+        return std.json.Value.parse_bytes(out.view_of()) catch { _ => fail invalid }
+    }
+    std.json.Value.parse(text) ?? std.json.Value.Str { value: text.clone() }
+}

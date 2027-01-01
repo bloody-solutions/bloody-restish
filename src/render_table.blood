@@ -1,0 +1,79 @@
+namespace bloody_restish
+
+priv struct TableRow {
+    index: u64,
+    number: Option<f64> = .None,
+    text: str = "",
+}
+
+priv fn row_order(a: TableRow, b: TableRow) -> Ordering {
+    if a.number is .Some(left) && b.number is .Some(right) {
+        if left < right { return .Less }
+        if left > right { return .Greater }
+        return .Equal
+    }
+    // Give mixed-type columns a total ordering without coercing numeric strings.
+    if a.number.is_some() { return .Less }
+    if b.number.is_some() { return .Greater }
+    std.text.cmp(a.text, b.text)
+}
+
+priv fn grid(v: std.json.Value, columns: str, sort_by: str = "") -> str fails { Problem } {
+    if v.is_object() {
+        let single = std.buf.new<std.json.Value>()
+        single.push(v.clone())
+        return grid(.List { items: move single }, columns, sort_by)?
+    }
+    let invalid = Problem { message: "Expected an array of objects for table or CSV output" }
+    let large = Problem { message: "Table too large. Try -o ndjson" }
+    let .List { items } = v else { fail invalid }
+    if items.len() == 0 { return "(empty)\n" }
+    if items.len() > 100_000 { fail large }
+    let cols: Vec<str> = []
+    if !columns.is_empty() {
+        for col in columns.split(",") {
+            let key = col.trim()
+            if key.is_empty() || cols.contains(key) { fail Problem { message: "Expected distinct column names" } }
+            cols.push(move key)
+            if cols.len() > 64 || cols.len() * items.len() > 100_000 { fail large }
+        }
+    }
+    for i in 0..items.len() {
+        let .Object { keys, .. } = items.get(i) else { fail invalid }
+        if !columns.is_empty() { continue }
+        for j in 0..keys.len() {
+            if !cols.contains(keys.get(j)) { cols.push(keys.get(j).clone()) }
+            if cols.len() > 64 || cols.len() * items.len() > 100_000 { fail large }
+        }
+    }
+    if cols.is_empty() { fail invalid }
+    // Sort on the source cell even if --rsh-columns hides that column.
+    let order: Vec<TableRow> = []
+    for i in 0..items.len() {
+        let row = TableRow { index: i }
+        if !sort_by.is_empty() && items.get(i).get_view(sort_by) is .Some(cell) && !cell.is_null() {
+            row.number = cell.as_f64()
+            row.text = plain(cell)
+        }
+        order.push(move row)
+    }
+    if !sort_by.is_empty() { order.sort_by { a, b => row_order(a, b) } }
+    let rows: Vec<Vec<str>> = []
+    let out = ""
+    for i in 0..=items.len() {
+        let row: Vec<str> = []
+        for key in cols {
+            let s = if i == 0 { key.clone() }
+                else if items.get(order[i - 1].index).get_view(key) is .Some(cell) && !cell.is_null() { plain(cell) }
+                else { "" }
+            row.push(std.text.escape_term_hazards(s))
+        }
+        rows.push(move row)
+    }
+    let widths = std.text.column_widths(rows)
+    let width: u64 = 0
+    for w in widths { width += w + 2 }
+    if width * rows.len() > 16 * 1024 * 1024 { fail large }
+    for row in rows { std.text.push_row(mut out, row, widths) }
+    out
+}

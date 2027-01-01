@@ -1,0 +1,44 @@
+namespace bloody_restish
+
+// Recursively apply object fields. Array literals replace the whole field.
+priv fn edit_merge(move original: std.json.Value, changes: std.json.Value) -> std.json.Value {
+    let .Object { keys: names, values: updates } = changes else { return changes.clone() }
+    let .Object { keys, values } = move original else { return changes.clone() }
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..keys.len() { positions.insert(keys[i].clone(), i) }
+    for i in 0..names.len() {
+        if positions.lookup(names[i]) is .Some(pos) {
+            let child = std.mem.replace(mut values[pos], .Null)
+            values[pos] = edit_merge(move child, updates[i])
+        } else {
+            keys.push(names[i].clone())
+            values.push(updates[i].clone())
+        }
+    }
+    .Object { keys, values }
+}
+
+priv fn edit_fields(before: str, fields: Vec<str>) -> str fails { Problem } {
+    let original = std.json.Value.parse(before) catch { _ => fail Problem { message: "Expected a JSON resource" } }
+    if !original.is_object() { fail Problem { message: "Shorthand edits require a JSON object" } }
+    // A standalone array patch is a replacement. Do not silently interpret
+    // an indexed edit or an append as a request to discard existing items.
+    for field in fields {
+        let last: u8 = 0
+        let quoted = false
+        let escaped = false
+        for i in 0..field.len() {
+            let ch = field.byte(i)
+            if escaped { escaped = false; continue }
+            if quoted && ch == '\\' { escaped = true; continue }
+            if ch == '"' { quoted = !quoted }
+            if quoted || std.json.is_ws(ch) { continue }
+            if ch == '[' && !(last is ':' | '[' | ',') {
+                fail Problem { message: "Use the editor for indexed edits, or assign a complete array" }
+            }
+            last = ch
+        }
+    }
+    let changes = std.json.Value.parse(shorthand(fields)?) catch { _ => fail Problem { message: "Invalid edit fields" } }
+    edit_merge(move original, changes).encode()
+}

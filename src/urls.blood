@@ -1,0 +1,40 @@
+namespace bloody_restish
+
+fn verb(word: str) -> Option<http.Method> {
+    match std.text.ascii_upper_str(word) {
+        "GET" => .Some(.Get),
+        "HEAD" => .Some(.Head),
+        "POST" => .Some(.Post),
+        "PUT" => .Some(.Put),
+        "PATCH" => .Some(.Patch),
+        "DELETE" => .Some(.Delete),
+        "OPTIONS" => .Some(.Options),
+        "QUERY" => .Some(.Query),
+        _ => .None,
+    }
+}
+
+// Parse strictly before normalisation, so whitespace and malformed hosts fail locally.
+fn url_for(target: str) -> str fails { Problem } {
+    let bad = Problem { message: "Expected an HTTP(S) URL without credentials or a fragment" }
+    let url = if target.contains("://") { target.clone() } else { "https://$target" }
+    let parsed = std.url.parse_view(url) catch { std.Malformed { .. } => fail bad }
+    if !(parsed.scheme is "https" | "http") || parsed.host.is_empty() ||
+        !parsed.userinfo.is_empty() || parsed.fragment.is_some() { fail bad }
+    let canonical = std.url.parse(url) catch { std.Malformed { .. } => fail bad }
+    canonical.href()
+}
+
+fn with_query(url: str, query: Vec<str>) -> str fails { Problem } {
+    let out = url.clone()
+    for arg in query {
+        let pair = arg.split_once("=") catch {
+            NotFound {} => fail Problem { message: "Use -q name=value" }
+        }
+        if pair.before.is_empty() { fail Problem { message: "Empty query parameter name" } }
+        let next = ""
+        std.url.push_with_query(mut next, out, pair.before, pair.after, .Percent)
+        out = move next
+    }
+    out
+}

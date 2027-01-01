@@ -1,0 +1,67 @@
+namespace bloody_restish
+
+fn execute(opts: Options) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client } fails { Problem, std.sys.IoError } {
+    let words = opts.words
+    if opts.version || (!words.is_empty() && words[0] == "version") {
+        std.sys.Stdio.write_out("bloody-restish 0.1.0\n")?
+        return 0
+    }
+    if words.is_empty() || words[0] == "help" {
+        std.sys.Stdio.write_out("${usage()}\n")?
+        return 0
+    }
+    let first = words[0]
+    if !opts.token_env.is_empty() && !(first == "api" && words.len() > 1 && words[1] == "profile") {
+        fail Problem { message: "--token-env is for api profile only" }
+    }
+    if !opts.profile.is_empty() && !valid_name(first) {
+        fail Problem { message: "Use -p with a named API operation" }
+    }
+    if first != "edit" && (opts.dry_run || opts.yes || opts.no_editor) {
+        fail Problem { message: "Use --dry-run, --yes or --no-editor with edit" }
+    }
+    if !opts.sort_by.is_empty() && (opts.output != "table" || opts.stream) {
+        fail Problem { message: "Use --rsh-sort-by with non-streaming table output" }
+    }
+    let external = opts.output.starts_with("plugin:")
+    if first is "bulk" | "edit" | "config" | "shell" | "cache" | "api" | "mcp" | "diff" | "plugin" | "doctor" | "links" {
+        if opts.stream || external || opts.follow || opts.retry_unsafe || !opts.server.is_empty() {
+            fail Problem { message: "Use request options with a URL or named operation" }
+        }
+        if !opts.oauth_url.is_empty() || !opts.oauth_device.is_empty() || !opts.oauth_secret.is_empty() || !opts.oauth_id.is_empty() || !opts.oauth_scope.is_empty() {
+            fail Problem { message: "OAuth flags apply to a direct request or a named operation" }
+        }
+        if !opts.checks.is_empty() { fail Problem { message: "--expect is for requests only" } }
+    }
+    if first == "config" { return config_command(opts)? }
+    if first == "edit" { return edit(opts)? }
+    if first == "shell" { return shell(opts)? }
+    if first == "cache" { return cache_command(opts)? }
+    if first == "bulk" { return bulk(opts)? }
+    if first == "plugin" { return plugins(opts)? }
+    if first == "mcp" && !opts.help { return mcp(opts)? }
+    if opts.help {
+        if valid_name(first) {
+            let api = load_api(first)?
+            let help = if words.len() > 1 { operation_help(api.spec, words[1])? } else { operations(api.spec)? }
+            std.sys.Stdio.write_out("$first  ${api.base}\n$help")?
+        } else { std.sys.Stdio.write_out("${usage()}\n")? }
+        return 0
+    }
+    if first == "doctor" { return doctor()? }
+    if first == "diff" { return diff_command(opts)? }
+    if first != "bulk" && (opts.force || opts.remote || !opts.url_template.is_empty() || !opts.match_expr.is_empty()) {
+        fail Problem { message: "Bulk options are only available on the bulk command" }
+    }
+    if !opts.ignore.is_empty() { fail Problem { message: "--ignore is for diff only" } }
+    if first == "api" { return api(opts)? }
+    if !opts.spec.is_empty() { fail Problem { message: "--spec is for api connect or sync" } }
+    if !external && !(opts.output is "" | "gron" | "cbor" | "raw" | "json" | "yaml" | "ndjson" | "lines" | "csv" | "table") {
+        fail Problem { message: "Unknown output format" }
+    }
+    if !opts.columns.is_empty() && opts.output != "table" { fail Problem { message: "Use --rsh-columns with -o table" } }
+    if first == "links" { return links(opts)? }
+
+    run_request(opts, external)?
+}

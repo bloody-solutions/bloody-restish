@@ -1,0 +1,59 @@
+namespace bloody_restish
+
+priv fn edit_file(text: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let editor = std.sys.Env.var("EDITOR") ?? ""
+    if !std.path.is_abs(editor) {
+        fail Problem { message: "Set EDITOR to an absolute executable path without arguments" }
+    }
+    let directory = std.r#test.TempDir.with_prefix("bloody-restish")?
+    defer std.r#test.TempDir.close_quiet(move directory)
+    let path = directory.join("resource.json")?
+    // Private 0700 directory and an exclusive 0600 file. The editor may save
+    // by renaming, so reopen by name and reject links after it exits.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    }
+    std.sys.Fs.close(move fd)?
+    let cmd = std.sys.RawCommand.new([std.text.into_bytes(editor.clone()), std.text.into_bytes(path.clone())])
+    let how = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    if !(std.sys.run_raw_inherit(cmd, how)? is .Code { code: 0 }) {
+        fail Problem { message: "Editor exited unsuccessfully. Nothing sent" }
+    }
+    let info = std.sys.Fs.lstat(path)?
+    if !(info.kind is .File) || info.nlink > 1 { fail Problem { message: "Expected a regular edited file" } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 8 * 1024 * 1024)?
+    bytes.to_str() catch { _ => fail Problem { message: "Expected UTF-8 JSON from the editor" } }
+}
+
+priv fn edit_guard(mut update: http.ClientRequest, resp: http.ClientResponse, force: bool) fails { Problem } {
+    let bad = Problem { message: "Invalid edit precondition" }
+    let tags = resp.headers.get_all("ETag")
+    if tags.len() == 1 {
+        let tag = tags[0]
+        if tag.len() >= 2 && tag.starts_with("\"") && tag.ends_with("\"") && !tag[1..tag.len()-1].contains("\"") {
+            update.headers.set("If-Match", tag) catch { _ => fail bad }
+            return
+        }
+    }
+    let dates = resp.headers.get_all("Last-Modified")
+    if dates.len() == 1 && http.parse_date(dates[0]).is_some() {
+        update.headers.set("If-Unmodified-Since", dates[0]) catch { _ => fail bad }
+        return
+    }
+    if !force { fail Problem { message: "No strong ETag or Last-Modified. Use --force only if an unconditional PUT is safe" } }
+}
+
+priv fn confirm_edit(delta: str) -> bool needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        fail Problem { message: "No interactive terminal. Review with --dry-run before using --yes" }
+    }
+    std.sys.Stdio.write_err_bytes("${delta}Send these changes with PUT? [y/N] ")?
+    let answer = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in_max(mut answer, 32)?
+    std.text.ascii_lower_str((answer.to_str() ?? "").trim()) is "y" | "yes"
+}

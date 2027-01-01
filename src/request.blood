@@ -17,6 +17,7 @@ fn request(method: http.Method, target: str, opts: Options, move body: http.Clie
         total_ms: opts.timeout_ms, headers_ms: opts.timeout_ms, idle_ms: opts.timeout_ms,
         connect_ms: std.num.min(opts.timeout_ms, 10_000),
     })
+    req.max_response_bytes = opts.max_mib * 1024 * 1024
     add_headers(mut req, opts.headers)?
     if !req.headers.contains("User-Agent") {
         req.headers.set("User-Agent", "bloody-restish/0.1.0") catch {
@@ -48,7 +49,7 @@ fn send(req: http.ClientRequest, verbose: bool) -> http.ClientResponse
             fail Problem { message: why }
         },
         http.ClientError.Response { kind, .. } => {
-            if kind is .BodyTooLarge { .. } { fail Problem { message: "Response exceeds 8 MiB" } }
+            if kind is .BodyTooLarge { .. } { fail Problem { message: "Response exceeds ${req.max_response_bytes} bytes" } }
             fail Problem { message: "Failed to read the HTTP response" }
         },
     }
@@ -78,26 +79,4 @@ fn typed_body(move bytes: Vec<u8>) -> http.ClientBody {
 
 fn status_code(status: u16, ignore: bool) -> u8 {
     if ignore || status < 300 { 0 } else { (status / 100).to_u8() }
-}
-
-// Never replay a body or a mutating operation. If Retry-After is too far
-// away or uses an unrecognised format, return the response to the caller.
-fn fetch_request(req: http.ClientRequest, opts: Options) -> http.ClientResponse
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client }
-    fails { Problem, std.sys.IoError } {
-    let resp = cached_send(req, opts)?
-    if !(req.method is .Get | .Head | .Options) || !req.body.is_empty() { return resp }
-    let delay: i64 = 200
-    for attempt in 0..opts.retries {
-        if !(resp.status is 429 | 502 | 503 | 504) { break }
-        let wait = if resp.header("Retry-After") is .Some(header) {
-            let n = std.num.parse_u64(header.trim()) ?? 31
-            if n > 30 { break }
-            n.to_i64() * 1000
-        } else { delay }
-        std.time.sleep(std.time.millis(wait))
-        resp = send(req, opts.verbose)?
-        delay *= 2
-    }
-    resp
 }

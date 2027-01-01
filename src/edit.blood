@@ -1,0 +1,67 @@
+namespace bloody_restish
+
+fn edit(opts: Options) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, http.Client } fails { Problem, std.sys.IoError } {
+    if opts.help {
+        std.sys.Stdio.write_out("""
+        bloody-restish edit URL [FIELDS] [--dry-run] [--no-editor] [-y | --yes] [--force]
+
+        Fetch JSON and edit it using the absolute executable path in EDITOR.
+        Supply shorthand fields to change a resource without launching the editor.
+        --no-editor alone prints the document. --dry-run prints changed paths.
+        --yes skips confirmation. --force allows PUT if the API lacks validators.
+        """)?
+        return 0
+    }
+    if opts.words.len() < 2 || opts.data.is_some() || !opts.ignore.is_empty() || opts.cache ||
+        opts.remote || !opts.url_template.is_empty() || !opts.match_expr.is_empty() {
+        fail Problem { message: "Use edit URL [FIELDS] [--dry-run | --yes]" }
+    }
+    let target = opts.words[1]
+    let req = request(.Get, target, opts, .Empty)?
+    for field in req.headers.entries() {
+        let name = std.text.ascii_lower_str(field.name)
+        if name.starts_with("if-") || name is "range" | "content-type" | "x-http-method"
+            | "x-http-method-override" | "x-method-override" {
+            fail Problem { message: "Edit controls its own method, content type and preconditions" }
+        }
+    }
+    let resp = send(req, opts.verbose)?
+    if resp.status != 200 { fail Problem { message: "Expected a complete resource (GET returned HTTP ${resp.status})" } }
+    let before = response_text(resp)?
+    // Compare each side to itself to reject duplicate object keys even inside
+    // completely new or deleted branches before serialisation or transmission.
+    let _ = compare_json(before, before, [])?
+    let after = if opts.words.len() > 2 {
+        edit_fields(before, opts.words.slice(2, opts.words.len()))?
+    } else {
+        let pretty = std.json.format_pretty(before) catch { _ => fail Problem { message: "Expected JSON" } }
+        if opts.no_editor {
+            if !opts.silent { std.sys.Stdio.write_out("$pretty\n")? }
+            return 0
+        }
+        edit_file("$pretty\n")?
+    }
+    if after.len() > 8 * 1024 * 1024 { fail Problem { message: "Edited document exceeds 8 MiB" } }
+    let _ = compare_json(after, after, []) catch {
+        Problem { .. } => fail Problem { message: "Edited JSON is invalid, too deep or contains duplicate keys" }
+    }
+    let delta = compare_json(before, after, [])?
+    if delta.is_empty() {
+        if !opts.silent { std.sys.Stdio.write_out("No changes.\n")? }
+        return 0
+    }
+    if opts.dry_run {
+        if !opts.silent { std.sys.Stdio.write_out(delta)? }
+        return 0
+    }
+    let update = request(.Put, target, opts, .Json { data: move after })?
+    edit_guard(mut update, resp, opts.force)?
+    if !opts.yes && !confirm_edit(delta)? { return 1 }
+    let result = send(update, opts.verbose)?
+    if result.status == 412 || result.status == 409 {
+        fail Problem { message: "Edit conflict. Fetch the latest version and review your changes" }
+    }
+    if !opts.silent { render(result, opts.filter, opts.output, opts.include, opts.columns, opts.sort_by)? }
+    status_code(result.status, false)
+}

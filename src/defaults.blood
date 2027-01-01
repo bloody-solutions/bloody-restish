@@ -1,0 +1,35 @@
+namespace bloody_restish
+
+// Parse explicit flags last, including values equal to the original defaults.
+fn configured(args: Vec<str>) -> Options
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let opts = parse(args)?
+    if opts.words.is_empty() || opts.version || opts.help { return opts }
+    let first = opts.words[0]
+    if first is "config" | "edit" | "bulk" | "api" | "cache" | "diff" | "mcp" | "help" | "version" |
+        "shell" | "doctor" | "links" | "plugin" { return opts }
+    if valid_name(first) && opts.profile.is_empty() {
+        opts.profile = std.sys.Env.var_non_empty("RSH_PROFILE") ?? ""
+    }
+    if opts.config.is_empty() && std.sys.Env.var_non_empty("RSH_CONFIG").is_none() && (try directory()).is_err() { return opts }
+    let path = config_path(opts)?
+    if !std.sys.Fs.exists(path)? {
+        if !opts.config.is_empty() || std.sys.Env.var_non_empty("RSH_CONFIG").is_some() {
+            fail Problem { message: "The selected defaults file does not exist" }
+        }
+        return opts
+    }
+    let defaults = from_defaults(read_config(path)?)?
+    defaults.profile = opts.profile.clone()
+    parse(args, defaults)?
+}
+
+fn override_server(target: str, server: str) -> str fails { Problem } {
+    let bad = Problem { message: "Use an HTTP(S) origin with no path, query or credentials" }
+    let replacement = std.url.parse(url_for(server)?) catch { _ => fail bad }
+    if !server.contains("://") || replacement.href() != "${replacement.origin()}/" { fail bad }
+    let src = std.url.parse(url_for(target)?) catch { _ => fail bad }
+    let href = src.href()
+    let suffix = href[src.origin().len()..href.len()]
+    "${replacement.origin()}$suffix"
+}

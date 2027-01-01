@@ -1,0 +1,28 @@
+namespace bloody_restish
+
+fn diff_input(source: str, opts: Options) -> str
+    needs { std.sys.Stdio, http.Client, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if source == "-" {
+        let bytes = stdin_bytes()?
+        return std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail Problem { message: "Expected UTF-8 on stdin" } }
+    }
+    if source.starts_with("https://") || source.starts_with("http://") { return fetch_text(source, opts)? }
+    read_text(source)?
+}
+
+fn diff_command(opts: Options) -> u8
+    needs { std.sys.Stdio, http.Client, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if opts.words.len() != 3 || (opts.words[1] == "-" && opts.words[2] == "-") {
+        fail Problem { message: "Use diff LEFT RIGHT with at most one '-' for stdin" }
+    }
+    if !opts.headers.is_empty() || !opts.query.is_empty() || opts.data.is_some() ||
+        !opts.filter.is_empty() || !opts.output.is_empty() || !opts.spec.is_empty() {
+        fail Problem { message: "Diff accepts --ignore, --rsh-ca-cert, -t, -S and -v. Pipe private responses via stdin" }
+    }
+    let before = diff_input(opts.words[1], opts)?
+    let after = diff_input(opts.words[2], opts)?
+    let changes = compare_json(before, after, opts.ignore)?
+    if changes.is_empty() { return 0 }
+    if !opts.silent { std.sys.Stdio.write_out(changes)? }
+    1
+}

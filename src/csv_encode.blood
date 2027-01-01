@@ -1,0 +1,83 @@
+namespace bloody_restish
+
+priv struct CsvSession {
+    columns: Vec<str> = [],
+    warned: Set<str> = Set.new(),
+    row: u64 = 0,
+    warnings: str = "",
+}
+
+priv fn csv_cell(mut out: std.bytes.Bytes, s: str) {
+    // Match Go's CSV quoting of leading whitespace and the COPY end marker.
+    if s == "\\." || (!s.is_empty() && std.text.is_whitespace(std.text.decode_char(s, 0).c)) {
+        out.push_byte('"')
+        out.push_str(s.replace("\"", "\"\""))
+        out.push_byte('"')
+    } else { csv.write_field(mut out, s, csv.Options.rfc4180()) }
+}
+
+priv fn csv_row(body: std.json.Value, i: u64) -> view std.json.Value from { body } fails { Problem } {
+    if body.is_object() { return body }
+    if body.at_view(i) is .Some(row) && row.is_object() { return row }
+    fail Problem { message: "CSV expects an object at row $i" }
+}
+
+// The first non-empty batch fixes the sorted schema. Later pages cannot
+// rewrite a header already on stdout, so report each new key once.
+priv fn csv_batch(mut session: CsvSession, body: std.json.Value) -> str fails { Problem } {
+    if body.is_null() { return "" }
+    if !body.is_array() && !body.is_object() {
+        fail Problem { message: "CSV expects an object or array of objects" }
+    }
+    let count = if body.is_array() { body.len() } else { 1u64 }
+    if count == 0 { return "" }
+    let first = session.row == 0
+    let out = std.bytes.Bytes.new()
+    for i in 0..count {
+        let row = csv_row(body, i)?
+        let extras: Vec<str> = []
+        if row is .Object { keys, .. } {
+            for k in 0..keys.len() {
+                let key = keys.get(k).clone()
+                if session.columns.contains(key) { continue }
+                if first {
+                    if session.columns.len() >= 1024 { fail Problem { message: "Too many CSV columns" } }
+                    session.columns.push(key.clone())
+                } else if session.warned.insert(key.clone()) {
+                    extras.push(std.text.escape_term_hazards(key))
+                }
+            }
+        }
+        if !extras.is_empty() {
+            extras.sort()
+            let names = std.text.join(extras, ", ")
+            session.warnings.push("warning: csv formatter ignoring fields not present in header at row ${session.row + i + 1}: $names\n")
+        }
+    }
+    if session.columns.len() * count > 1_000_000 { fail Problem { message: "Too many CSV cells" } }
+    if first {
+        session.columns.sort()
+        for j in 0..session.columns.len() {
+            if j != 0 { out.push_byte(',') }
+            csv_cell(mut out, session.columns[j])
+        }
+        out.push_byte('\n')
+    }
+    for i in 0..count {
+        let row = csv_row(body, i)?
+        for j in 0..session.columns.len() {
+            if j != 0 { out.push_byte(',') }
+            if row.get_view(session.columns[j]) is .Some(cell) && !cell.is_null() {
+                csv_cell(mut out, cell.as_str() ?? cell.encode())
+            }
+        }
+        out.push_byte('\n')
+    }
+    session.row += count
+    out.to_str() catch { std.Malformed { .. } => fail Problem { message: "Invalid UTF-8 in CSV output" } }
+}
+
+fn csv_encode(v: std.json.Value) -> str fails { Problem } {
+    let session = CsvSession {}
+    csv_batch(mut session, v)?
+}

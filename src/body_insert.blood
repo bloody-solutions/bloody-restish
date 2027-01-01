@@ -1,0 +1,50 @@
+namespace bloody_restish
+
+priv fn body_object() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+// Build only the missing containers. An index may update an existing item or
+// append the next one, but can never cause a large sparse allocation.
+priv fn body_insert(mut node: std.json.Value, path: Vec<BodyKey>, pos: u64, move value: std.json.Value) fails { Problem } {
+    if pos == path.len() {
+        node = move value
+        return
+    }
+    let conflict = Problem { message: "Conflicting shorthand paths" }
+    let fresh: std.json.Value = if pos + 1 == path.len() {
+        .Null
+    } else if path[pos + 1] is .Index(_) {
+        .List { items: std.buf.new<std.json.Value>() }
+    } else {
+        body_object()
+    }
+    let old = std.mem.replace(mut node, .Null)
+    match path[pos] {
+        .Name(key) => {
+            let .Object { keys, values } = move old else { fail conflict }
+            let i: u64 = 0
+            while i < keys.len() && keys[i] != key { i += 1 }
+            if i == keys.len() {
+                keys.push(key.clone())
+                values.push(move fresh)
+            } else if pos + 1 == path.len() {
+                fail Problem { message: "Duplicate shorthand field" }
+            }
+            body_insert(mut values[i], path, pos + 1, move value)?
+            node = .Object { keys, values }
+        }
+        .Index(index) => {
+            let .List { items } = move old else { fail conflict }
+            let i = index ?? items.len()
+            if i > items.len() { fail Problem { message: "Array index would leave a gap" } }
+            if i == items.len() {
+                items.push(move fresh)
+            } else if pos + 1 == path.len() {
+                fail Problem { message: "Duplicate array index" }
+            }
+            body_insert(mut items[i], path, pos + 1, move value)?
+            node = .List { items }
+        }
+    }
+}

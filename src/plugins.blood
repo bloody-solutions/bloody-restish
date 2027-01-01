@@ -1,16 +1,98 @@
 namespace bloody_restish
 
-fn plugins(opts: Options) -> u8 needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    let words = opts.words
-    if words.len() == 1 || (words.len() == 2 && words[1] == "list") || opts.help {
+fn plugins(opts: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let w = opts.words
+    if w.len() == 1 || (w.len() == 2 && w[1] == "list") || opts.help {
         std.sys.Stdio.write_out("""
         bulk      built-in    Check out, compare and synchronise resources
         csv       built-in    CSV formatter and reader
         mcp       built-in    Expose a connected API as read-only MCP tools
         pkcs11    separate    Build the CBOR TLS signer with make signer
+
+        plugin install FILE | debug FILE | remove NAME | list
+        Install and debug execute a local program. Only use trusted files.
+        Select a registered formatter with -o plugin:NAME or -o plugin:NAME:FORMAT.
         """)?
         std.sys.Stdio.write_out("\n")?
+        let dir = plugin_directory()?
+        if std.sys.Fs.exists(dir)? {
+            let names: Vec<str> = []
+            for entry in std.sys.Fs.list(dir)? {
+                if !entry.name.ends_with(".json") { continue }
+                let name = entry.name[0..entry.name.len()-5]
+                if plugin_name(name) { names.push(name.clone()) }
+            }
+            names.sort()
+            for name in names { std.sys.Stdio.write_out("$name   registered formatter\n")? }
+        }
         return 0
     }
-    fail Problem { message: "Use plugin list or run a built-in by name" }
+    if w.len() == 3 && w[1] == "remove" {
+        std.sys.Fs.remove(plugin_file(w[2])?)?
+        return 0
+    }
+    if w.len() == 3 && (w[1] is "install" | "debug") {
+        let path = std.sys.Fs.resolve(w[2])?
+        let digest = fingerprint(path)?
+        let raw = run_plugin(path, true, [])?
+        let m = decode_manifest(raw)?
+        if w[1] == "debug" {
+            std.sys.Stdio.write_out("${csv_json(m)?.encode()}\n")?
+            return 0
+        }
+        let info = formatter_info(m)?
+        let file = plugin_file(info.0)?
+        let record = Formatter { path: move path, digest: move digest, formats: info.1.clone() }
+        std.sys.Fs.make_dir_all(plugin_directory()?)?
+        std.sys.Fs.write_atomic(file, std.json.encode(record))?
+        std.sys.Stdio.write_out("Registered ${info.0} for ${std.text.join(record.formats, ", ")}\n")?
+        return 0
+    }
+    fail Problem { message: "Use plugin list, install FILE, debug FILE or remove NAME" }
+}
+
+priv fn load_formatter(output: str) -> (Formatter, str)
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let parts = output.split(":")
+    if !(parts.len() is 2 | 3) || parts[0] != "plugin" {
+        fail Problem { message: "Use -o plugin:NAME or -o plugin:NAME:FORMAT" }
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(plugin_file(parts[1])?, 65536)?
+    let record = std.json.decode_bytes<Formatter>(data) catch {
+        _ => fail Problem { message: "Invalid formatter registration" }
+    }
+    let fmt = if parts.len() == 2 { parts[1] } else { parts[2] }
+    if !plugin_name(fmt) || !record.formats.contains(fmt) { fail Problem { message: "Unsupported plugin format" } }
+    if fingerprint(record.path)? != record.digest { fail Problem { message: "Plugin changed. Check it before reinstalling" } }
+    (move record, fmt.clone())
+}
+
+// Give formatters the selected value and the status. Keep the original URL,
+// headers, credentials and any unselected fields out of the CBOR payload.
+priv fn formatter_input(name: str, status: u16, body: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    for event in ["start", "item", "end"] {
+        e.map(if event == "item" { 4 } else { 3 })
+        e.text("type"); e.text("formatter")
+        e.text("format"); e.text(name)
+        e.text("event"); e.text(event)
+        if event == "item" {
+            e.text("response"); e.map(2)
+            e.text("status"); e.u64(status.to_u64())
+            e.text("body"); e.raw(body)
+        }
+    }
+    e.finish()
+}
+
+fn run_formatter(plugin: (Formatter, str), resp: http.ClientResponse, filter: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let data = cbor_encode(select_value(resp, filter)?)?
+    let input = formatter_input(plugin.1, resp.status, data)
+    let out = run_plugin(plugin.0.path, false, input)?
+    if std.sys.Stdio.is_tty(1) {
+        let text = std.text.from_utf8(out) catch { _ => fail Problem { message: "Redirect binary plugin output to a file" } }
+        std.sys.Stdio.write_out(terminal_text(text))?
+    } else { std.sys.Stdio.write_out(out)? }
 }

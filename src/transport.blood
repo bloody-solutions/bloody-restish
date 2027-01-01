@@ -1,0 +1,62 @@
+namespace bloody_restish
+
+// Replaying a body or mutating operation requires an explicit opt-in. If Retry-After is too far
+// away or uses an unrecognised format, return the response to the caller.
+fn fetch_request(req: http.ClientRequest, opts: Options) -> http.ClientResponse
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client }
+    fails { Problem, std.sys.IoError } {
+    let resp = cached_send(req, opts)?
+    if !opts.retry_unsafe && (!(req.method is .Get | .Head | .Options) || !req.body.is_empty()) { return resp }
+    let delay: i64 = 200
+    for attempt in 0..opts.retries {
+        if !(resp.status is 429 | 502 | 503 | 504) { break }
+        let backoff = resp.header("Retry-After") ?? (resp.header("X-Retry-In") ?? "")
+        let wait = if !backoff.is_empty() {
+            let header = backoff
+            let n = std.num.parse_u64(header.trim()) ?? 3601
+            if n > 3600 { break }
+            n.to_i64() * 1000
+        } else { delay }
+        if wait > opts.retry_wait_ms.to_i64() { break }
+        std.time.sleep(std.time.millis(wait))
+        resp = send(req, opts.verbose)?
+        delay *= 2
+    }
+    resp
+}
+
+// Short content-type names encode structured input. Bytes supplied by a
+// caller (including already encoded data) pass through untouched.
+fn encode_body(move body: http.ClientBody, kind: str) -> http.ClientBody fails { Problem } {
+    if !(kind is "cbor" | "csv" | "yaml") { return body }
+    if body is .Json { data } {
+        let v = std.json.Value.parse(data) catch { _ => fail Problem { message: "Expected JSON" } }
+        if kind == "cbor" { return .Bytes { data: cbor_encode(v)? } }
+        if kind == "csv" { return .Text { data: csv_encode(v)? } }
+        return .Text { data: format_value(v, "yaml", false)? }
+    }
+    body
+}
+
+fn fetch_redirects(mut req: http.ClientRequest, opts: Options) -> http.ClientResponse
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client }
+    fails { Problem, std.sys.IoError } {
+    let resp = fetch_request(req, opts)?
+    if !opts.follow { return resp }
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(req.url.clone())
+    let bad = Problem { message: "Refusing an invalid or cross-origin redirect" }
+    while resp.status is 301 | 302 | 303 | 307 | 308 {
+        let locations = resp.headers.get_all("Location")
+        if locations.is_empty() { break }
+        if locations.len() != 1 || locations[0].is_empty() { fail bad }
+        let base = std.url.parse(req.url) catch { _ => fail bad }
+        let next = base.resolve(locations[0]) catch { _ => fail bad }
+        if next.origin() != base.origin() || !next.userinfo.is_empty() || next.fragment.is_some() { fail bad }
+        let url = next.href()
+        if seen.len() > 10 || !seen.insert(url.clone()) { fail Problem { message: "Redirect cycle or too many hops" } }
+        req.url = move url
+        resp = fetch_request(req, opts)?
+    }
+    resp
+}

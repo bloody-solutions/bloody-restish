@@ -1,0 +1,75 @@
+namespace bloody_restish
+
+// End offsets are inclusive in shorthand and exclusive in jq-style slices.
+// Resolve negative offsets with unsigned subtraction only after checking bounds.
+priv fn query_offset(raw: str, size: u64, fallback: u64) -> u64 fails { Problem } {
+    if raw.is_empty() { return fallback }
+    let digits = raw.strip_prefix("-") ?? raw.clone()
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(offset) = parsed else { fail Problem { message: "Invalid array index" } }
+    if !raw.starts_with("-") || offset == 0 { return offset }
+    if offset > size { fail Problem { message: "Array index out of bounds" } }
+    size-offset
+}
+
+priv struct QueryRow { index: u64, key: std.json.Value }
+
+priv fn query_transform(v: std.json.Value, step: str) -> std.json.Value fails { Problem } {
+    if step == "length" {
+        if v.is_bool() || v.is_number() { fail Problem { message: "Expected an array, object, string or null for length" } }
+        if v.as_str() is .Some(s) { return std.json.Value.from_u64(std.text.char_count(s)) }
+        return std.json.Value.from_u64(v.len())
+    }
+    if v.len() > 250_000 { fail Problem { message: "Query result too large" } }
+    let result = std.buf.new<std.json.Value>()
+    if step == "keys" && v is .Object { keys, .. } {
+        let names: Vec<str> = []
+        for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+        names.sort()
+        for name in names { result.push(.Str { value: name.clone() }) }
+        return .List { items: move result }
+    }
+    let .List { items } = v else { fail Problem { message: "Expected an array in query" } }
+    if step == "first" || step == "last" {
+        if items.len() == 0 { return .Null }
+        return items.get(if step == "first" { 0 } else { items.len()-1 }).clone()
+    }
+    if step.starts_with("index(") {
+        let index = query_offset(step[6..step.len()-1], items.len(), items.len())?
+        if index >= items.len() { fail Problem { message: "Array index out of bounds" } }
+        return items.get(index).clone()
+    }
+    if step.starts_with("range(") || step.starts_with("slice(") {
+        let .Ok(bounds) = try step[6..step.len()-1].split_once(":") else { fail Problem { message: "Invalid slice" } }
+        let start = query_offset(bounds.before.trim(), items.len(), 0)?
+        let end = query_offset(bounds.after.trim(), items.len(), items.len())?
+        if end > items.len() { end = items.len() }
+        if end < items.len() && step.starts_with("range(") { end += 1 }
+        if start < end {
+            for i in start..end { result.push(items.get(i).clone()) }
+        }
+    } else if step == "keys" {
+        for i in 0..items.len() { result.push(std.json.Value.from_u64(i)) }
+    } else if step == "reverse" {
+        for i in 0..items.len() { result.push(items.get(items.len()-1-i).clone()) }
+    } else if step.starts_with("select(") {
+        let pred = predicate(step[7..step.len()-1])?
+        for i in 0..items.len() {
+            if matches_query(items.get(i), pred)? { result.push(items.get(i).clone()) }
+        }
+    } else {
+        let key = if step.starts_with("sort_by(") { query_key(step[8..step.len()-1].trim())? } else { "" }
+        let rows: Vec<QueryRow> = []
+        for i in 0..items.len() {
+            let cell = walk(items.get(i), key)?
+            if cell.is_array() || cell.is_object() { fail Problem { message: "Sort keys must be scalar" } }
+            rows.push(QueryRow { index: i, key: move cell })
+        }
+        rows.sort_by { a, b => query_order(a.key, b.key) }
+        for i in 0..rows.len() {
+            if step == "unique" && i > 0 && query_order(rows[i-1].key, rows[i].key) is .Equal { continue }
+            result.push(items.get(rows[i].index).clone())
+        }
+    }
+    .List { items: move result }
+}

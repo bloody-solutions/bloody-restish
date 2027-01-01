@@ -1,0 +1,68 @@
+namespace bloody_restish
+
+// Follow keys and zero-based indices without cloning every intermediate subtree.
+priv fn walk(root: std.json.Value, path: str) -> std.json.Value fails { Problem } {
+    let v: view std.json.Value = root
+    let bad = Problem { message: "Invalid filter. Try body.items[0].name" }
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '[' {
+            let start = i + 1
+            i = start
+            while i < path.len() && std.text.is_ascii_digit(path.byte(i)) { i += 1 }
+            if i == start || i == path.len() || path.byte(i) != ']' { fail bad }
+            let index = std.num.parse_u64(path[start..i]) ?? std.u64.MAX
+            i += 1
+            let .Some(child) = v.at_view(index) else { fail Problem { message: "No item at index $index" } }
+            v = child
+        } else {
+            if i > 0 {
+                if path.byte(i) != '.' { fail bad }
+                i += 1
+            }
+            let start = i
+            while i < path.len() && !(path.byte(i) is '.' | '[' | ']') { i += 1 }
+            if start == i { fail bad }
+            let key = path[start..i].clone()
+            let .Some(child) = v.get_view(key) else { fail Problem { message: "No field '${std.text.escape_term_hazards(key)}'" } }
+            v = child
+        }
+    }
+    v.to_owned()
+}
+
+priv fn response_text(resp: http.ClientResponse) -> str fails { Problem } {
+    std.text.from_utf8_slice(resp.bytes()) catch {
+        std.Malformed { .. } => fail Problem { message: "Binary response. Redirect -o raw to a file" }
+    }
+}
+
+priv fn select_value(resp: http.ClientResponse, filter: str) -> std.json.Value fails { Problem } {
+    if filter == "status" { return std.json.Value.from_u64(resp.status.to_u64()) }
+    if filter == "headers" {
+        let obj = std.json.object()
+        let seen: Set<str> = Set.new()
+        for h in resp.headers.entries() {
+            if !seen.insert(std.text.ascii_lower_str(h.name)) { continue }
+            let values = resp.headers.get_all(h.name)
+            if values.len() < 2 {
+                obj.push(h.name, .Str { value: std.text.from_utf8_lossy(h.value) })
+            } else {
+                let items = std.buf.new<std.json.Value>()
+                for value in values { items.push(.Str { value: value.clone() }) }
+                obj.push(h.name, .List { items })
+            }
+        }
+        return obj.finish()
+    }
+    if filter.starts_with("headers.") {
+        let .Some(value) = resp.header(filter[8..filter.len()]) else { fail Problem { message: "Header not found" } }
+        return .Str { value }
+    }
+    let body = response_value(resp)?
+    if filter.is_empty() || filter == "body" { return body }
+    if filter == "body." || filter.starts_with("body.[") { fail Problem { message: "Expected a field after body." } }
+    project(body, filter)?
+}
+
+priv fn plain(v: std.json.Value) -> str { v.as_str() ?? v.encode() }

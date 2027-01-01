@@ -1,0 +1,53 @@
+namespace bloody_restish
+
+// A response ETag can be used as If-Match only if it is a strong, single tag.
+priv fn bulk_guard(mut req: http.ClientRequest, saved: BulkSnapshot, current: BulkResource) fails { Problem } {
+    let bad = Problem { message: "Invalid validator in bulk metadata" }
+    let tag = saved.etag
+    if tag.len() >= 2 && tag.starts_with("\"") && tag.ends_with("\"") && !tag[1..tag.len()-1].contains("\"") {
+        req.headers.set("If-Match", tag) catch { _ => fail bad }
+    } else if !saved.modified.is_empty() {
+        req.headers.set("If-Unmodified-Since", saved.modified) catch { _ => fail bad }
+    } else if current.version.is_empty() || current.version != saved.resource.version {
+        fail Problem { message: "Push refused. No matching version or usable validator. Review before --force" }
+    }
+}
+
+priv fn bulk_upload(opts: Options, path: str, local: str, saved: Option<BulkSnapshot>, current: Option<BulkResource>, base: str)
+    -> str needs { http.Client, std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let deleting = local.is_empty()
+    let method: http.Method = if deleting { .Delete } else { .Put }
+    let body: http.ClientBody = if deleting { .Empty } else { .Json { data: bulk_json(local)? } }
+    let target: str = ""
+    if saved is .Some(old) {
+        let .Some(now) = current else { fail Problem { message: "Remote resource disappeared. Refusing to push $path" } }
+        if old.resource.url != now.url { fail Problem { message: "Resource URL changed for $path" } }
+        target = now.url.clone()
+    } else {
+        if current.is_some() || deleting || path.contains("%") {
+            fail Problem { message: "Cannot create $path. Check the name and pull first" }
+        }
+        let prefix = if base.ends_with("/") { base.clone() } else { "$base/" }
+        target = "$prefix${path[0..path.len()-5]}"
+        if bulk_filename(base, target)? != path { fail Problem { message: "Invalid new resource name" } }
+    }
+    let req = request(method, target, opts, move body)?
+    if saved is .None {
+        req.headers.set("If-None-Match", "*") catch { _ => fail Problem { message: "Invalid creation guard" } }
+    } else if !opts.force && saved is .Some(old) && current is .Some(now) {
+        bulk_guard(mut req, old, now)?
+    }
+    let resp = send(req, opts.verbose)?
+    if !resp.is_ok() || resp.status == 202 {
+        fail Problem { message: "Push of $path was not confirmed (HTTP ${resp.status})" }
+    }
+    if deleting {
+        std.sys.Fs.remove(".rshbulk/$path")?
+        return "deleted"
+    }
+    // Never reuse a pre-write validator. Fetch the server's canonical representation.
+    let next = bulk_get(BulkResource { url: move target, version: "" }, opts)?
+    // Keep local edits intact even if the server responds with an older copy.
+    std.sys.Fs.write_atomic(".rshbulk/$path", std.json.encode(next))?
+    if saved.is_none() { "created" } else { "updated" }
+}

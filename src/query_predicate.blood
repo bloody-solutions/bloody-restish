@@ -1,0 +1,96 @@
+namespace bloody_restish
+
+priv struct Predicate {
+    path: str,
+    op: str,
+    target: std.json.Value = .Null,
+    lower: bool = false,
+}
+
+priv fn query_key(key: str) -> str fails { Problem } {
+    if key.is_empty() || key.contains("(") || key.contains(")") || key.contains("..") || key.contains("!") || key.contains("=") {
+        fail Problem { message: "Expected a field path such as .name" }
+    }
+    if key == "@" { return "" }
+    key.strip_prefix(".") ?? key.clone()
+}
+
+priv fn predicate(expr: str) -> Predicate fails { Problem } {
+    let bad = Problem { message: "Invalid selection. Try select(.id >= 2)" }
+    let path = expr.trim()
+    let op = ""
+    let target: std.json.Value = .Null
+    for i in 0..expr.len() {
+        if !(expr.byte(i) is '!' | '=' | '<' | '>' | ' ') { continue }
+        let tail = expr[i..expr.len()].clone()
+        for symbol in ["==", "!=", "<=", ">=", "<", ">", " contains "] {
+            if tail.starts_with(symbol) { op = symbol.clone(); break }
+        }
+        if op.is_empty() { continue }
+        path = expr[0..i].trim()
+        let raw = tail[op.len()..tail.len()].trim()
+        if raw.is_empty() { fail bad }
+        if (try std.json.Value.parse(raw)) is .Ok(v) { target = move v }
+        else {
+            if raw.contains("\"") || raw.starts_with("=") || raw.starts_with(">") || raw.starts_with("<") || raw.contains(" ") || raw.contains("(") { fail bad }
+            target = .Str { value: move raw }
+        }
+        break
+    }
+    let lower = path.ends_with(".lower") && path.len() > 6
+    if lower { path = path[0..path.len()-6].clone() }
+    Predicate { path: query_key(path)?, op, target, lower }
+}
+
+// Preserve integer precision for IDs, including those outside the safe f64 range.
+priv fn query_order(a: std.json.Value, b: std.json.Value) -> Ordering {
+    if a.is_null() { return if b.is_null() { .Equal } else { .Less } }
+    if b.is_null() { return .Greater }
+    if a.is_bool() || b.is_bool() {
+        if !a.is_bool() { return .Greater }
+        if !b.is_bool() { return .Less }
+        if a == b { return .Equal }
+        return if a.as_bool() ?? false { .Greater } else { .Less }
+    }
+    if a.is_number() && b.is_number() {
+        if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) {
+            if x < y { return .Less }
+            if x > y { return .Greater }
+            return .Equal
+        }
+        if a.as_u64() is .Some(x) && b.as_u64() is .Some(y) {
+            if x < y { return .Less }
+            if x > y { return .Greater }
+            return .Equal
+        }
+        if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) {
+            if x < y { return .Less }
+            if x > y { return .Greater }
+            return .Equal
+        }
+        return std.text.cmp(a.encode(), b.encode())
+    }
+    if a.is_number() { return .Less }
+    if b.is_number() { return .Greater }
+    std.text.cmp(a.as_str_view() ?? "", b.as_str_view() ?? "")
+}
+
+priv fn matches_query(item: std.json.Value, pred: Predicate) -> bool fails { Problem } {
+    let v = walk(item, pred.path)?
+    if pred.lower && v.as_str() is .Some(s) { v = .Str { value: std.text.ascii_lower_str(s) } }
+    if pred.op.is_empty() { return !v.is_null() && (v.as_bool() ?? true) }
+    if pred.op == " contains " {
+        if v.as_str() is .Some(s) && pred.target.as_str() is .Some(needle) { return s.contains(needle) }
+        return false
+    }
+    if pred.op == "==" || pred.op == "!=" {
+        let equal = if v.is_number() && pred.target.is_number() { query_order(v, pred.target) is .Equal } else { v == pred.target }
+        return equal == (pred.op == "==")
+    }
+    if !(v.is_number() && pred.target.is_number()) && !(v.is_str() && pred.target.is_str()) { return false }
+    match query_order(v, pred.target) {
+        .Less => pred.op == "<" || pred.op == "<=",
+        .Greater => pred.op == ">" || pred.op == ">=",
+        .Equal => pred.op == "<=" || pred.op == ">=",
+    }
+}

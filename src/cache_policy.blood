@@ -1,0 +1,71 @@
+namespace bloody_restish
+
+priv fn cacheable_request(req: http.ClientRequest, opts: Options) -> bool {
+    if !opts.cache || opts.no_cache || !(req.method is .Get) || !(req.body is .Empty)
+        || !opts.headers.is_empty() || !opts.ca_cert.is_empty() { return false }
+    let url = std.url.parse_view(req.url) catch { std.Malformed { .. } => return false }
+    if !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some() { return false }
+    for field in req.headers.entries() {
+        if !std.text.eq_ignore_ascii_case(field.name, "User-Agent") { return false }
+    }
+    true
+}
+
+priv fn cache_seconds(text: str) -> u64 {
+    if text.is_empty() { return std.u64.MAX }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return std.u64.MAX }
+    }
+    std.num.parse_u64(text) ?? std.u64.MAX
+}
+
+priv fn cache_lifetime(headers: http.ClientHeaders, stored: i64) -> i64 {
+    let explicit = false
+    let lifetime: i64 = 0
+    let controls = headers.get_all("Cache-Control")
+    if controls.len() != 1 { return 0 }
+    for word in controls[0].split(",") {
+        let directive = std.text.ascii_lower_str(word.trim())
+        if directive == "public" { explicit = true; continue }
+        if directive is "immutable" | "must-revalidate" { continue }
+        if lifetime > 0 || !directive.starts_with("max-age=") { return 0 }
+        let seconds = cache_seconds(directive[8..directive.len()])
+        if seconds == 0 || seconds == std.u64.MAX { return 0 }
+        lifetime = std.num.min(seconds, 86400).to_i64()
+    }
+    if !explicit || lifetime == 0 { return 0 }
+    let ages = headers.get_all("Age")
+    let dates = headers.get_all("Date")
+    if ages.len() > 1 || dates.len() > 1 { return 0 }
+    let age: i64 = 0
+    if !ages.is_empty() {
+        let seconds = cache_seconds(ages[0])
+        if seconds >= lifetime.to_u64() { return 0 }
+        age = seconds.to_i64()
+    }
+    if !dates.is_empty() {
+        let .Some(date) = http.parse_date(dates[0]) else { return 0 }
+        age = std.num.max(age, stored - date.ns / 1_000_000_000)
+    }
+    std.num.max(lifetime - age, 0)
+}
+
+priv fn cache_header_allowed(name: str) -> bool {
+    // Decline unknown fields rather than risk storing a credential or a variant.
+    std.text.ascii_lower_str(name) is "cache-control" | "date" | "age" | "expires" | "etag"
+        | "last-modified" | "content-type" | "content-length" | "content-encoding" | "content-language"
+        | "server" | "connection" | "keep-alive" | "transfer-encoding" | "accept-ranges"
+}
+
+priv fn cache_restore(entry: CachedResponse, req: http.ClientRequest, now: i64) -> Option<http.ClientResponse> {
+    if entry.stored < 0 || now < entry.stored || entry.stored > 10_000_000_000 { return .None }
+    let headers = http.ClientHeaders.new()
+    for field in entry.headers {
+        if !cache_header_allowed(field.name) { return .None }
+        if (try headers.append(field.name, field.value)).is_err() { return .None }
+    }
+    if now - entry.stored >= cache_lifetime(headers, entry.stored) { return .None }
+    let body = std.enc.base64_decode_vec(entry.body, .Standard) catch { std.Malformed { .. } => return .None }
+    if body.len() > CACHE_BODY_LIMIT || body.len() > req.max_response_bytes { return .None }
+    .Some(http.ClientResponse { status: 200, url: req.url.clone(), headers, body })
+}

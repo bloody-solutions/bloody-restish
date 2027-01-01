@@ -1,39 +1,5 @@
 namespace bloody_restish
 
-// Normalise simple jq-style pipelines to the same array-preserving shorthand.
-// .body.items | map(.name) and .body.items[] | .name both mean items[].name.
-priv fn projection_path(filter: str) -> str fails { Problem } {
-    let bad = Problem { message: "Invalid filter. Try body.items[].{id,name}" }
-    if filter.len() > 4096 { fail Problem { message: "Filter exceeds 4096 bytes" } }
-    let path = ""
-    let stages = filter.split("|")
-    if stages.len() > 16 { fail bad }
-    for i in 0..stages.len() {
-        let step = stages[i].trim()
-        if step.is_empty() { fail bad }
-        if step.starts_with("map(") && step.ends_with(")") {
-            path.push("[]")
-            step = step[4..step.len()-1].trim()
-            if step.is_empty() { fail bad }
-        } else if i > 0 && !step.starts_with(".") && !step.starts_with("{") {
-            fail bad
-        }
-        if step == "." { continue }
-        if step.starts_with(".") { step = step.strip_prefix(".") ?? "" }
-        if step.starts_with(".") || step.contains("(") || step.contains(")") { fail bad }
-        if i == 0 && path.is_empty() {
-            if step == "body" { continue }
-            if step.starts_with("body.") {
-                step = step.strip_prefix("body.") ?? ""
-                if step.is_empty() || step.starts_with(".") || step.starts_with("[") { fail bad }
-            } else if step.starts_with("body[") { step = step.strip_prefix("body") ?? "" }
-        }
-        if !path.is_empty() && !step.starts_with("[") { path.push(".") }
-        path.push(step)
-    }
-    path
-}
-
 priv struct Projection {
     paths: Vec<str> = [],
     fields: Map<str, str> = Map.new(),
@@ -102,7 +68,7 @@ priv fn Projection.apply(mut plan: Projection, root: std.json.Value, index: u64)
 
 /// Select paths such as items[0].name, items[].name and items[].{id, label: user.name}.
 /// Each [] keeps an array dimension. A final object projection keeps the requested key order.
-fn project(body: std.json.Value, filter: str) -> std.json.Value fails { Problem } {
+priv fn project_path(body: std.json.Value, filter: str) -> std.json.Value fails { Problem } {
     let plan = projection(filter)?
     plan.apply(body, 0)?
 }

@@ -1,52 +1,5 @@
 namespace bloody_restish
 
-// Keep the base URL and its validated spec together so a failed refresh can't
-// replace a working connection. Request headers never enter this record.
-@derive(std.Json)
-struct Connection { base: str, spec: str }
-
-fn valid_name(name: str) -> bool {
-    if name.is_empty() || name.len() > 64 || !std.text.is_ascii_lower(name.byte(0)) ||
-        verb(name).is_some() || name is "api" | "diff" | "help" | "version" | "localhost" | "mcp" | "csv" | "bulk" | "plugin" | "cache" | "shell" | "doctor" | "config" | "links" | "edit" | "cert" { return false }
-    for i in 1..name.len() {
-        let c = name.byte(i)
-        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-' || c == '_') {
-            return false
-        }
-    }
-    true
-}
-
-fn directory() -> str needs { std.sys.Env } fails { Problem } {
-    let dir = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
-    if std.path.is_abs(dir) { return std.path.join(dir, "bloody-restish") }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if !std.path.is_abs(home) { fail Problem { message: "Set HOME or XDG_CONFIG_HOME to an absolute path" } }
-    std.path.join(home, ".config/bloody-restish")
-}
-
-fn file_for(name: str) -> str needs { std.sys.Env } fails { Problem } {
-    if !valid_name(name) { fail Problem { message: "Choose an API name like 'demo' or 'my-shop'" } }
-    std.path.join(directory()?, "$name.json")
-}
-
-fn base_url(target: str) -> str fails { Problem } {
-    let base = url_for(target)?
-    if base.contains("?") { fail Problem { message: "The API base URL cannot have a query string" } }
-    if base.ends_with("/") { base[0..base.len()-1].clone() } else { base }
-}
-
-fn load_api(name: str) -> Connection needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
-    let path = file_for(name)?
-    if !std.sys.Fs.exists(path)? { fail Problem { message: "Unknown API '$name'. Run 'api connect $name URL' first" } }
-    let source = read_text(path)?
-    let record = std.json.decode<Connection>(source) catch {
-        std.json.Bad { .. } => fail Problem { message: "Invalid API file for '$name'. Reconnect it with 'api connect'" }
-    }
-    let _ = base_url(record.base)?
-    record
-}
-
 fn fetch_text(url: str, opts: Options) -> str
     needs { http.Client, std.sys.Stdio } fails { Problem } {
     let req = request(.Get, url, opts, .Empty)?

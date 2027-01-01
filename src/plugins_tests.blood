@@ -1,0 +1,38 @@
+namespace bloody_restish
+
+test "the bundled CSV plugin advertises a v2 formatter" {
+    let m = decode_manifest(csv_discovery(false))?
+    let info = formatter_info(m)?
+    assert info.0 == "csv" && info.1 == ["csv"]
+    assert (try decode_manifest(csv_discovery(true))).is_err()
+    assert (try decode_manifest([0xff])).is_err()
+    for bad in ["../csv", ".evil", "/", "", "With Spaces", "-arg"] { assert !plugin_name(bad) }
+}
+
+test "the formatter protocol passes the selected value to a real Blood plugin" {
+    provide { std.sys.Stdio.Capture } {
+        let v = std.json.Value.parse(r#"[{"name":"Tea","id":4}]"#)?
+        let data = formatter_input("csv", 200, cbor_encode(v)?)
+        std.sys.Stdio.Capture.feed(data)
+        assert csv_plugin([])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "id,name\n4,Tea\n"
+    }
+}
+
+test "registered formatter checks the selected format and binary before execution" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Fs.make_dir_all(plugin_directory()?)?
+        std.sys.Fs.write_atomic("/trusted", "original")?
+        let record = Formatter { path: "/trusted", formats: ["csv"], digest: fingerprint("/trusted")? }
+        std.sys.Fs.write_atomic(plugin_file("local")?, std.json.encode(record))?
+        assert load_formatter("plugin:local:csv")?.1 == "csv"
+        let failed0: Option<(Formatter, str)> = try load_formatter("plugin:local:xml")
+        assert failed0.is_none()
+        let failed1: Option<(Formatter, str)> = try load_formatter("plugin:../local")
+        assert failed1.is_none()
+        std.sys.Fs.write_atomic("/trusted", "changed")?
+        let failed2: Option<(Formatter, str)> = try load_formatter("plugin:local:csv")
+        assert failed2.is_none()
+    }
+}

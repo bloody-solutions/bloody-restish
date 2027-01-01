@@ -1,0 +1,71 @@
+namespace bloody_restish
+
+test "line output distinguishes strings from JSON" {
+    let data = r#"["Tea",true,{"a":1}]"#
+    assert rendered(data, "", "lines")? == "Tea\ntrue\n{\"a\":1}\n"
+    assert rendered(data, "", "ndjson")? == "\"Tea\"\ntrue\n{\"a\":1}\n"
+}
+
+test "tables align sparse records and CSV quotes embedded delimiters" {
+    let data = r#"[{"name":"Tea","n":1},{"name":"Chai","milk":true}]"#
+    assert rendered(data, "", "table")? == "name  n  milk\nTea   1  \nChai     true\n"
+    assert rendered(data, "", "csv")? == "milk,n,name\n,1,Tea\ntrue,,Chai\n"
+    assert rendered(r#"[{"a":"Tea, \"hot\""}]"#, "", "csv")? == "a\n\"Tea, \"\"hot\"\"\"\n"
+    assert (try grid(std.json.Value.parse("[1]")?, "")).is_err()
+}
+
+test "gron sorts object members and quotes keys that need brackets" {
+    let source = r#"{"z":[null,{"x-y":"a\nb"}],"a":false}"#
+    let expected = "json = {};\njson.a = false;\njson.z = [];\njson.z[0] = null;\njson.z[1] = {};\njson.z[1][\"x-y\"] = \"a\\nb\";\n"
+    assert rendered(source, "", "gron")? == expected
+    assert rendered(source, "body.z[1]", "gron")? == "json = {};\njson[\"x-y\"] = \"a\\nb\";\n"
+    assert rendered("{\"ok\":true}", "", "auto")? == "{\n  \"ok\": true\n}\n"
+}
+
+test "table sorts numerically, preserves ties and supports hidden sort columns" {
+    let data = r#"[{"name":"Tea","n":10},{"name":"Chai","n":2},{"name":"Coffee","n":2}]"#
+    let value = std.json.Value.parse(data)?
+    assert grid(value, "name", "n")? == "name\nChai\nCoffee\nTea\n"
+    assert grid(value, "name", "name")? == "name\nChai\nCoffee\nTea\n"
+    assert grid(std.json.Value.parse(r#"{"name":"Tea"}"#)?, "")? == "name\nTea\n"
+    let resp = http.ClientResponse { status: 200, body: std.bytes.of_str(data) }
+    provide { std.sys.Stdio.Capture } {
+        render(resp, "", "table", false, "name", "n")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "name\nChai\nCoffee\nTea\n"
+    }
+}
+
+test "CBOR encodes one binary item with no extra newline and can be filtered" {
+    let source = http.ClientResponse { status: 200, body: std.bytes.of_str(r#"{"n":1}"#) }
+    provide { std.sys.Stdio.Capture } {
+        render(source, "", "cbor", false)?
+        let bytes = std.sys.Stdio.Capture.stdout_bytes()
+        assert std.enc.hex_str(bytes) == "a1616e01"
+        let resp = http.ClientResponse { status: 200, body: move bytes }
+        resp.headers.set("Content-Type", "Application/vnd.test+cbor; version=1")?
+        assert select_value(resp, "body.n")?.as_u64() == .Some(1)
+    }
+    let body = std.json.Value.parse(r#"["text",1.25,-2,18446744073709551615,-18446744073709551616,true,null]"#)?
+    assert cbor_decode(cbor_encode(body)?)? == body
+    assert (try cbor_encode(std.json.Value.parse("18446744073709551616")?)).is_err()
+    assert (try cbor_decode([0xff])).is_err()
+    assert (try cbor_decode([0xf6, 0xf6])).is_err()
+}
+
+test "response content types make CSV and YAML available to JSON filters" {
+    let resp = http.ClientResponse { status: 200, body: std.bytes.of_str("name,price\nTea,2\n") }
+    resp.headers.set("Content-Type", "text/csv; charset=utf-8")?
+    assert select_value(resp, "body[0].name")?.as_str() == .Some("Tea")
+    resp.headers.set("Content-Type", "application/yaml")?
+    resp.body = std.bytes.of_str("- name: Tea\n  price: 2\n")
+    assert select_value(resp, "body[0].price")?.as_u64() == .Some(2)
+}
+
+test "CBOR to CBOR preserves byte strings without a JSON round trip" {
+    let resp = http.ClientResponse { status: 200, body: [0x42, 0x00, 0xff] }
+    resp.headers.set("Content-Type", "application/cbor")?
+    provide { std.sys.Stdio.Capture } {
+        render(resp, "", "cbor", false)?
+        assert std.sys.Stdio.Capture.stdout_bytes() == resp.body
+    }
+}

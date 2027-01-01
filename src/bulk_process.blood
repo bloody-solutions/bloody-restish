@@ -1,0 +1,94 @@
+namespace bloody_restish
+
+priv fn bulk_process(opts: Options, command: str, checkout: BulkCheckout, index: Map<str, BulkResource>) -> u8
+    needs { std.sys.Fs, http.Client, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let skipped: u64 = 0
+    let changed: u64 = 0
+    let explicit = opts.words.len() > 2 && command != "init"
+    for path in bulk_paths(opts, index)? {
+        let saved = bulk_snapshot(checkout.url, path)?
+        let current = index.lookup(path)
+        let exists = bulk_file(path)?
+        if saved.is_none() && !explicit && !(command is "pull" | "init") {
+            if command is "status" | "diff" { bulk_print(opts, "remote added $path")? }
+            continue
+        }
+        if saved.is_none() && explicit && command != "push" { fail Problem { message: "Untracked file $path" } }
+        if saved.is_none() && exists && !explicit {
+            bulk_print(opts, "skipped existing file $path")?
+            skipped += 1
+            continue
+        }
+        let local = if exists { bulk_text(path)? } else { "" }
+        if exists && !bulk_matches(local, opts.match_expr)? { continue }
+        if !exists && !opts.match_expr.is_empty() { continue }
+        if command == "list" {
+            if !exists { continue }
+            bulk_print(opts, path)?
+            if !opts.filter.is_empty() {
+                let value = std.json.Value.parse(local) catch { _ => fail Problem { message: "Invalid JSON in $path" } }
+                bulk_print(opts, walk(value, opts.filter)?.encode())?
+            }
+            continue
+        }
+        if command == "reset" {
+            if saved is .Some(previous) {
+                bulk_write(path, previous.body, exists)?
+                bulk_print(opts, "reset $path")?
+            }
+            continue
+        }
+        let local_diff = ""
+        let remote_state = "added"
+        if saved is .Some(previous) {
+            local_diff = if !exists { "removed" } else { compare_json(previous.body, local, [])? }
+            if current is .Some(now) {
+                if now.url != previous.resource.url { fail Problem { message: "Resource URL changed for $path" } }
+                remote_state = if now.version.is_empty() || previous.resource.version.is_empty() {
+                    if command == "status" && compare_json(previous.body, bulk_get(now, opts)?.body, [])?.is_empty() {
+                        ""
+                    } else { "modified" }
+                } else if now.version == previous.resource.version { "" } else { "modified" }
+            } else { remote_state = "removed" }
+        }
+        if command == "status" {
+            if !local_diff.is_empty() { bulk_print(opts, if exists { "local modified $path" } else { "local removed $path" })? }
+            if !remote_state.is_empty() { bulk_print(opts, "remote $remote_state $path")? }
+        } else if command == "diff" {
+            let delta = local_diff.clone()
+            if opts.remote && saved is .Some(previous) {
+                delta = if current is .Some(now) { compare_json(previous.body, bulk_get(now, opts)?.body, [])? } else { "removed" }
+            }
+            if !delta.is_empty() { bulk_print(opts, "$path\n$delta")? }
+        } else if command == "push" {
+            if local_diff.is_empty() && saved.is_some() { continue }
+            if !exists && !explicit {
+                bulk_print(opts, "skipped missing $path. Use bulk push $path to delete it remotely")?
+                skipped += 1
+                continue
+            }
+            let result = bulk_upload(opts, path, local, saved, current, checkout.url)?
+            bulk_print(opts, "$result $path")?
+            changed += 1
+        } else if !remote_state.is_empty() {
+            if !local_diff.is_empty() {
+                bulk_print(opts, "skipped local changes in $path")?
+                skipped += 1
+                continue
+            }
+            let .Some(now) = current else {
+                bulk_print(opts, "remote removed $path, kept local copy")?
+                skipped += 1
+                continue
+            }
+            let fresh = bulk_get(now, opts)?
+            if exists && bulk_text(path)? != local { fail Problem { message: "$path changed during pull" } }
+            bulk_write(path, fresh.body, exists)?
+            std.sys.Fs.write_atomic(".rshbulk/$path", std.json.encode(fresh))?
+            bulk_print(opts, "pulled $path")?
+            changed += 1
+        }
+    }
+    if command is "pull" | "init" | "push" { bulk_print(opts, "$changed changed, $skipped skipped")? }
+    if skipped > 0 { 1 } else { 0 }
+}

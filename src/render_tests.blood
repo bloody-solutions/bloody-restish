@@ -16,7 +16,7 @@ test "filter walks JSON objects and arrays" {
     assert rendered("[[false]]", "body[0][0]", "")? == "false\n"
     assert rendered("[null]", "[0]", "")? == "null\n"
     let resp = http.ClientResponse { status: 200, body: std.bytes.of_str(body) }
-    for bad in ["body.", "items[0]name", "items[1]", "items[-1]", "items[0", "items..", "nope"] {
+    for bad in ["body.", "items[0]name", "items[1]", "items[-2]", "items[0", "items..", "nope"] {
         assert (try select_value(resp, bad)).is_err()
     }
 }
@@ -61,18 +61,4 @@ test "terminals escape controls and pretty print JSON" {
         render(hazard, "x", "raw", false)?
         assert std.sys.Stdio.Capture.stdout_text()? == "\\x1b[31m"
     }
-}
-
-test "line output distinguishes strings from JSON" {
-    let data = r#"["Tea",true,{"a":1}]"#
-    assert rendered(data, "", "lines")? == "Tea\ntrue\n{\"a\":1}\n"
-    assert rendered(data, "", "ndjson")? == "\"Tea\"\ntrue\n{\"a\":1}\n"
-}
-
-test "tables align sparse records and CSV quotes embedded delimiters" {
-    let data = r#"[{"name":"Tea","n":1},{"name":"Chai","milk":true}]"#
-    assert rendered(data, "", "table")? == "name  n  milk\nTea   1  \nChai     true\n"
-    assert rendered(data, "", "csv")? == "milk,n,name\n,1,Tea\ntrue,,Chai\n"
-    assert rendered(r#"[{"a":"Tea, \"hot\""}]"#, "", "csv")? == "a\n\"Tea, \"\"hot\"\"\"\n"
-    assert (try grid(std.json.Value.parse("[1]")?, "")).is_err()
 }

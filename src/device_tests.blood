@@ -1,0 +1,70 @@
+namespace bloody_restish
+
+priv fn device_opts() -> Options needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("APP_ID", "device id")
+    Options { oauth_url: "https://auth.test/token", oauth_device: "https://auth.test/start",
+        oauth_id: "APP_ID", oauth_scope: "read write", verbose: true, headers: ["X-Private: example"] }
+}
+
+test "OAuth device grant keeps private codes out of diagnostics and waits five seconds by default" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        http.ClientStubCtrl.on_post("/start", 200, r#"{"device_code":"private+code","verification_uri":"https://auth.test/verify","user_code":"AB-C1","expires_in":120}"#)
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"token_type":"Bearer","access_token":"access-token"}"#)
+        let opts = device_opts()
+        oauth("https://api.test", mut opts)?
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 2 && std.sys.Clock.now() == 5_000_000_000
+        assert calls[0].body is .Text { data } && data == "client_id=device+id&scope=read+write"
+        assert calls[1].body is .Text { data } && data == "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=device+id&device_code=private%2Bcode"
+        for call in calls {
+            assert !call.headers.contains("X-Private") && !call.headers.contains("Authorization")
+        }
+        assert opts.headers.contains("Authorization: Bearer access-token")
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()? == "Visit https://auth.test/verify and enter code AB-C1\n"
+    }
+}
+
+test "OAuth device grant backs off, honours expiry and stops on denial" {
+    for code in ["authorization_pending", "slow_down", "access_denied", "expired_token", "other"] {
+        provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            let opts = device_opts()
+            http.ClientStubCtrl.on_post("/start", 200, r#"{"device_code":"private","verification_uri":"https://auth.test/verify","user_code":"ABC","expires_in":11,"interval":1}"#)
+            http.ClientStubCtrl.on_post("/token", 400, "{\"error\":\"$code\",\"error_description\":\"secret\"}")
+            assert (try oauth("https://api.test", mut opts)) is .Err(Problem { message }) && !message.contains("secret")
+            assert opts.headers.len() == 1
+            if code == "authorization_pending" {
+                assert http.ClientStubCtrl.request_count() == 11 && std.sys.Clock.now() == 10_000_000_000
+            } else if code == "slow_down" {
+                assert http.ClientStubCtrl.request_count() == 3 && std.sys.Clock.now() == 7_000_000_000
+            } else { assert http.ClientStubCtrl.request_count() == 2 }
+        }
+    }
+}
+
+test "OAuth refuses unsafe device configuration and terminal control codes" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let opts = device_opts()
+        opts.oauth_secret = "SECRET"
+        assert (try oauth("https://api.test", mut opts)).is_err()
+        opts.oauth_secret = ""
+        opts.oauth_device = "http://auth.test/start"
+        assert (try oauth("https://api.test", mut opts)).is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+        opts.oauth_device = "https://auth.test/start"
+        http.ClientStubCtrl.on_post("/start", 200, r#"{"device_code":"private","verification_uri":"https://auth.test/verify","user_code":"ABC\u001b[31m","expires_in":60}"#)
+        assert (try oauth("https://api.test", mut opts)).is_err()
+        assert http.ClientStubCtrl.request_count() == 1
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "OAuth device poll doubles the interval on network timeouts" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let opts = device_opts()
+        http.ClientStubCtrl.on_post("/start", 200, r#"{"device_code":"private","verification_uri":"https://auth.test/verify","user_code":"ABC","expires_in":10,"interval":1}"#)
+        http.ClientStubCtrl.on_error(.Post, .Exact { path: "/token" }, .Timeout { phase: .Connect })
+        assert (try oauth("https://api.test", mut opts)).is_err()
+        assert http.ClientStubCtrl.request_count() == 4 && std.sys.Clock.now() == 7_000_000_000
+    }
+}

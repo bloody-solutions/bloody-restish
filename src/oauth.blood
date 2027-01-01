@@ -26,12 +26,23 @@ priv fn oauth_field(endpoint: str, name: str) -> str needs { std.sys.Env } fails
     encoded
 }
 
-fn oauth(target: str, mut opts: Options) needs { std.sys.Env, http.Client, std.sys.Stdio } fails { Problem } {
-    if opts.oauth_url.is_empty() && opts.oauth_id.is_empty() && opts.oauth_secret.is_empty() && opts.oauth_scope.is_empty() {
+priv fn oauth_post(url: str, move form: str, timeout: u64, basic: str = "") -> http.ClientRequest fails { Problem } {
+    let settings = Options { timeout_ms: timeout, headers: [
+        "Content-Type: application/x-www-form-urlencoded", "Accept: application/json"
+    ] }
+    if !basic.is_empty() { settings.headers.push("Authorization: Basic $basic") }
+    request(.Post, url, settings, .Text { data: move form })?.with_max_response_bytes(65_536)
+}
+
+fn oauth(target: str, mut opts: Options)
+    needs { std.sys.Env, http.Client, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let device = !opts.oauth_device.is_empty()
+    let confidential = !opts.oauth_secret.is_empty()
+    if !device && !confidential && opts.oauth_url.is_empty() && opts.oauth_id.is_empty() && opts.oauth_scope.is_empty() {
         return
     }
-    if opts.oauth_url.is_empty() || opts.oauth_id.is_empty() || opts.oauth_secret.is_empty() {
-        fail Problem { message: "Supply --oauth-token-url, --oauth-client-id-env and --oauth-client-secret-env together" }
+    if opts.oauth_url.is_empty() || opts.oauth_id.is_empty() || device == confidential {
+        fail Problem { message: "Use --oauth-token-url and --oauth-client-id-env with either --oauth-device-url or --oauth-client-secret-env" }
     }
     let endpoint = url_for(opts.oauth_url)?
     let resource = request(.Get, target, opts, .Empty)?
@@ -44,19 +55,20 @@ fn oauth(target: str, mut opts: Options) needs { std.sys.Env, http.Client, std.s
 
     // RFC 6749 sections 2.3.1 and 4.4.2. Encode each component before joining.
     let id = oauth_field(endpoint, opts.oauth_id)?
-    let secret = oauth_field(endpoint, opts.oauth_secret)?
-    let basic = std.enc.base64_str("$id:$secret", .Standard)
-    let form = "grant_type=client_credentials"
+    let form = if device { "client_id=$id" } else { "grant_type=client_credentials" }
     if !opts.oauth_scope.is_empty() {
         form.push("&scope=")
         std.url.encode_form(mut form, opts.oauth_scope)
     }
-    // The token request has no API headers, query options, cache or diagnostics.
-    let settings = Options { timeout_ms: opts.timeout_ms, headers: [
-        "Authorization: Basic $basic", "Content-Type: application/x-www-form-urlencoded", "Accept: application/json"
-    ] }
-    let req = request(.Post, endpoint, settings, .Text { data: move form })?.with_max_response_bytes(65_536)
-    let resp = send(req, false) catch { Problem { .. } => fail Problem { message: "OAuth token request failed" } }
+    // OAuth requests never inherit API headers, query options, cache or diagnostics.
+    let resp = if device {
+        device_grant(opts, endpoint, id, move form)?
+    } else {
+        let secret = oauth_field(endpoint, opts.oauth_secret)?
+        let basic = std.enc.base64_str("$id:$secret", .Standard)
+        let req = oauth_post(endpoint, move form, opts.timeout_ms, basic)?
+        send(req, false) catch { Problem { .. } => fail Problem { message: "OAuth token request failed" } }
+    }
     if resp.status != 200 { fail Problem { message: "OAuth token request returned HTTP ${resp.status}" } }
     let invalid = Problem { message: "Invalid OAuth bearer token response" }
     let token = resp.json<OAuthToken>() catch { _ => fail invalid }

@@ -46,3 +46,19 @@ test "rejects paths that can change the origin or escape the base" {
         assert (try resolve(spec, "get", [])).is_err()
     }
 }
+
+test "named operations accept declared query flags and shorthand body fields" {
+    let spec = r#"{"openapi":"3.1.0","paths":{"/items/{id}":{
+        "parameters":[{"in":"query","name":"pageSize"}],
+        "patch":{"operationId":"patchItem","parameters":[{"in":"query","name":"show_tags"}]}}}}"#
+    let opts = parse(["shop", "patch-item", "abc", "--page-size=7", "--show-tags", "a & b", "price: 5"])?
+    let fields: Vec<str> = []
+    let op = named_operation(spec, mut opts, mut fields)?
+    assert op.path == "/items/abc" && op.method == "PATCH"
+    assert fields == ["price: 5"]
+    assert opts.query == ["pageSize=7", "show_tags=a & b"]
+    assert operation_help(spec, "patch-item")?.contains("--page-size VALUE")
+    let invalid = parse(["shop", "patch-item", "abc", "--typo", "1"])?
+    assert (try named_operation(spec, mut invalid, mut fields)).is_err()
+    assert (try parse(["get", "example.test", "--typo", "1"])).is_err()
+}

@@ -1,0 +1,85 @@
+namespace bloody_restish
+
+priv fn edit_example() -> Options {
+    Options { words: ["edit", "https://example.test/books/1", "author.name: Ada, available:true"], yes: true }
+}
+
+priv fn edit_resource(validator: str, value: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    if !validator.is_empty() { h.set(validator, value)? }
+    let body = r#"{"author":{"name":"Bea","id":9},"genres":["Tea"]}"#
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/books/1" }, 200, move h, std.bytes.of_str(body)))
+}
+
+test "edit merges shorthand without dropping sibling fields and conditions the PUT" {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        edit_resource("ETag", "\"v1\"")?
+        http.ClientStubCtrl.on_put("/books/1", 204, "")
+        assert edit(edit_example())? == 0
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && sent[1].method is .Put
+        assert sent[1].headers.get("If-Match") == .Some("\"v1\"")
+        let .Json { data } = sent[1].body else { assert false }
+        let wanted = r#"{"author":{"name":"Ada","id":9},"genres":["Tea"],"available":true}"#
+        assert compare_json(wanted, data, [])?.is_empty()
+    }
+}
+
+test "edit preview and no-op edits never PUT" {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        edit_resource("", "")?
+        let opts = edit_example()
+        opts.dry_run = true
+        assert edit(opts)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("/author/name")
+        opts.dry_run = false
+        opts.words = ["edit", "example.test/books/1", "author.name: Bea"]
+        assert edit(opts)? == 0
+        opts.words = ["edit", "example.test/books/1"]
+        opts.no_editor = true
+        assert edit(opts)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Bea")
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "edit rejects weak or absent validators even with yes" {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        for tag in ["W/\"weak\"", "*", "\"one\", \"two\""] {
+            http.ClientStubCtrl.clear_routes()
+            edit_resource("ETag", tag)?
+            let result: Option<u8> = try edit(edit_example())
+            assert result.is_none()
+        }
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "edit honours Last-Modified and refuses a conflict without retrying" {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        let date = "Tue, 15 Nov 1994 12:45:26 GMT"
+        edit_resource("Last-Modified", date)?
+        http.ClientStubCtrl.on_put("/books/1", 412, "")
+        let result: Option<u8> = try edit(edit_example())
+        assert result.is_none()
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[1].headers.get("If-Unmodified-Since") == .Some(date)
+    }
+}
+
+test "edit force permits missing precondition but still needs confirmation" {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        edit_resource("", "")?
+        http.ClientStubCtrl.on_put("/books/1", 200, "{}")
+        let opts = edit_example()
+        opts.force = true
+        opts.yes = false
+        let result: Option<u8> = try edit(opts)
+        assert result.is_none()
+        assert http.ClientStubCtrl.request_count() == 1
+        opts.yes = true
+        assert edit(opts)? == 0
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}

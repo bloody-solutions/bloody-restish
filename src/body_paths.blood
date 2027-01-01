@@ -1,0 +1,75 @@
+namespace bloody_restish
+
+// Keep the request small and bound the work of looking up object fields.
+priv const BODY_DEPTH: u64 = 32
+priv const BODY_LIMIT: u64 = 262144
+
+priv struct BodyParser {
+    text: str,
+    at: u64 = 0,
+    fields: u64 = 0,
+}
+
+priv enum BodyKey {
+    Name(str),
+    Index(Option<u64>),
+}
+
+fn BodyParser.problem(p: BodyParser, why: str) -> Problem {
+    Problem { message: "$why at shorthand byte ${p.at + 1}" }
+}
+
+fn BodyParser.skip_space(mut p: BodyParser) {
+    p.at = std.json.skip_ws(p.text, p.at)
+}
+
+fn BodyParser.take(mut p: BodyParser, ch: u8) -> bool {
+    if p.at == p.text.len() || p.text.byte(p.at) != ch { return false }
+    p.at += 1
+    true
+}
+
+fn BodyParser.quoted(mut p: BodyParser) -> str fails { Problem } {
+    std.Json.from_json<str>(p.text, mut p.at) catch {
+        std.json.Bad { .. } => fail p.problem("invalid quoted string")
+    }
+}
+
+fn BodyParser.path(mut p: BodyParser, depth: u64) -> Vec<BodyKey> fails { Problem } {
+    let keys: Vec<BodyKey> = []
+    loop {
+        p.skip_space()
+        let start = p.at
+        let key = if start < p.text.len() && p.text.byte(start) == '"' {
+            p.quoted()?
+        } else {
+            while p.at < p.text.len() {
+                let ch = p.text.byte(p.at)
+                if std.json.is_ws(ch) || ch is '.' | '[' | ']' | '{' | '}' | ',' | ':' | '"' { break }
+                p.at += 1
+            }
+            if start == p.at { fail p.problem("expected a field name") }
+            p.text[start..p.at].clone()
+        }
+        keys.push(.Name(move key))
+        p.skip_space()
+        while p.take('[') {
+            if keys.len() + depth >= BODY_DEPTH { fail p.problem("path too deep") }
+            let first = p.at
+            while p.at < p.text.len() && std.text.is_ascii_digit(p.text.byte(p.at)) {
+                p.at += 1
+            }
+            let index: Option<u64> = if p.at == first {
+                .None
+            } else {
+                .Some(std.num.parse_u64(p.text[first..p.at]) ?? std.u64.MAX)
+            }
+            if !p.take(']') { fail p.problem("expected [] or a non-negative array index") }
+            keys.push(.Index(index))
+            p.skip_space()
+        }
+        if keys.len() + depth > BODY_DEPTH { fail p.problem("path too deep") }
+        if !p.take('.') { break }
+    }
+    move keys
+}

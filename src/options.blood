@@ -1,0 +1,67 @@
+namespace bloody_restish
+
+pub struct Problem { pub message: str }
+
+struct Options {
+    words: Vec<str> = [],
+    parameters: Vec<(str, str)> = [],
+    headers: Vec<str> = [],
+    query: Vec<str> = [],
+    data: Option<str> = .None,
+    filter: str = "",
+    output: str = "",
+    timeout_ms: u64 = 30_000,
+    include: bool = false,
+    ignore_status: bool = false,
+    verbose: bool = false,
+    silent: bool = false,
+    help: bool = false,
+    version: bool = false,
+    checks: Vec<Expectation> = [],
+    ca_cert: str = "",
+    spec: str = "",
+    ignore: Vec<str> = [],
+    url_template: str = "",
+    match_expr: str = "",
+    remote: bool = false,
+    force: bool = false,
+    no_paginate: bool = false,
+    max_pages: u64 = 25,
+    max_items: u64 = 0,
+    collect: bool = false,
+    stream: bool = false,
+    dry_run: bool = false,
+    no_editor: bool = false,
+    yes: bool = false,
+    sort_by: str = "",
+    content: str = "",
+    max_mib: u64 = 8,
+    retry_wait_ms: u64 = 30_000,
+    retry_unsafe: bool = false,
+    follow: bool = false,
+    no_cache: bool = false,
+    cache: bool = false,
+    retries: u64 = 0,
+    columns: str = "",
+    profile: str = "",
+    token_env: str = "",
+    server: str = "",
+    config: str = "",
+    oauth_device: str = "",
+    oauth_url: str = "",
+    oauth_id: str = "",
+    oauth_secret: str = "",
+    oauth_scope: str = "",
+}
+
+fn parse_timeout(value: str) -> u64 fails { Problem } {
+    let minutes = value.ends_with("m")
+    let ms = value.ends_with("ms")
+    let suffix: u64 = if ms { 2 } else if minutes || value.ends_with("s") { 1 } else { 0 }
+    let n = std.num.parse_u64(value[0..value.len() - suffix]) ?? 0
+    let scale: u64 = if ms { 1 } else if minutes { 60_000 } else { 1000 }
+    if n == 0 || n > 3_600_000 / scale {
+        fail Problem { message: "Use a timeout from 1ms to 3600s" }
+    }
+    n * scale
+}

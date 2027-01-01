@@ -1,0 +1,68 @@
+namespace bloody_restish
+
+priv fn stream_read(mut body: http.BodyHandle) -> http.ClientBodyChunk
+    needs { http.Client } fails { Problem }
+{
+    http.Client.read_body(mut body, 16 * 1024) catch {
+        _ => fail Problem { message: "Failed to read the HTTP stream" }
+    }
+}
+
+fn stream_request(req: http.ClientRequest, opts: Options) -> u8
+    needs { http.Client, std.sys.Stdio } fails { Problem, std.sys.IoError }
+{
+    if !opts.collect && !(opts.output is "" | "ndjson" | "lines") {
+        fail Problem { message: "Choose -o ndjson or -o lines for live output, or use --rsh-collect" }
+    }
+    if opts.cache || opts.retries > 0 || !opts.checks.is_empty() {
+        fail Problem { message: "Streaming does not support --cache, --rsh-retry or --expect" }
+    }
+    let request = req.clone()
+    // Keep connection and header deadlines. A quiet stream can last indefinitely.
+    request.timeout.total_ms = 0
+    request.timeout.idle_ms = 0
+    if !request.headers.contains("Accept") {
+        request.headers.set("Accept", "text/event-stream, application/x-ndjson, application/ndjson, application/jsonl") catch {
+            _ => fail Problem { message: "Invalid stream Accept header" }
+        }
+    }
+    let opened = http.Client.open(request) catch {
+        _ => fail Problem { message: "Failed to open the HTTP stream" }
+    }
+    let (status, headers, body) = opened.into_parts()
+    defer http.Client.close_body_quiet(move body)
+    let resp = http.ClientResponse { status, headers, method: req.method }
+    if opts.verbose { std.sys.Stdio.eprintln("< HTTP $status") }
+    if (opts.include || req.method is .Head) && !opts.silent { render(resp, "", "raw", true)? }
+    if req.method is .Head { return status_code(status, opts.ignore_status) }
+    if !resp.is_ok() {
+        let error = std.bytes.Bytes.new()
+        loop {
+            let chunk = stream_read(mut body)?
+            if error.len() + chunk.data.len() > 8 * 1024 * 1024 { fail Problem { message: "HTTP error body exceeds 8 MiB" } }
+            error.push_bytes(chunk.data)
+            if chunk.done { break }
+        }
+        resp.body = error.into_vec()
+        if !opts.silent { render(resp, "", "raw", false)? }
+        return status_code(status, opts.ignore_status)
+    }
+    if status == 204 || status == 205 { return 0 }
+    let media = resp.header("Content-Type") ?? ""
+    let kind = media[0..(media.find(";") ?? media.len())].trim()
+    let sse = std.text.eq_ignore_ascii_case(kind, "text/event-stream")
+    if !sse && !is_ndjson(resp) { fail Problem { message: "Expected an SSE or NDJSON response" } }
+    let state = LiveRecords { sse, response: move resp }
+    loop {
+        let chunk = stream_read(mut body)?
+        if feed_records(mut state, chunk.data, chunk.done, opts)? { break }
+    }
+    if opts.collect && !opts.silent {
+        if state.count == 0 { state.collected.push_byte('[') }
+        state.collected.push_byte(']')
+        state.response.body = state.collected.into_vec()
+        let format = if opts.output.is_empty() { "json" } else { opts.output.clone() }
+        render(state.response, opts.filter, format, false, opts.columns)?
+    }
+    0
+}

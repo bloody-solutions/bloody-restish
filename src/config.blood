@@ -1,0 +1,75 @@
+namespace bloody_restish
+
+// Request defaults have their own closed schema. A config file cannot choose a
+// new host, read arbitrary token variables, enable write retries or run code.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Defaults {
+    timeout: str = "30s",
+    retry: u64 = 0,
+    retry_max_wait: str = "30s",
+    max_pages: u64 = 25,
+    max_items: u64 = 0,
+    max_body_size: u64 = 8,
+    cache: bool = false,
+    output: str = "auto",
+}
+
+priv fn config_path(opts: Options) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !opts.config.is_empty() { return std.sys.Fs.resolve(opts.config)? }
+    if std.sys.Env.var_non_empty("RSH_CONFIG") is .Some(path) { return std.sys.Fs.resolve(path)? }
+    std.path.join(directory()?, "settings/defaults.json")
+}
+
+priv fn from_defaults(d: Defaults) -> Options fails { Problem } {
+    if !(d.output is "auto" | "raw" | "json" | "yaml" | "gron" | "cbor" | "table" | "csv" | "ndjson" | "lines") {
+        fail Problem { message: "Choose a built-in output format" }
+    }
+    if d.retry > 5 || d.max_body_size > 512 { fail Problem { message: "Invalid retry count or body size" } }
+    Options {
+        timeout_ms: parse_timeout(d.timeout)?, retries: d.retry, retry_wait_ms: parse_timeout(d.retry_max_wait)?,
+        max_pages: d.max_pages, max_items: d.max_items, max_mib: if d.max_body_size == 0 { 100 } else { d.max_body_size },
+        cache: d.cache, output: if d.output == "auto" { "" } else { d.output.clone() },
+    }
+}
+
+priv fn checked_defaults(data: str) -> Defaults fails { Problem } {
+    let d = std.json.decode<Defaults>(data) catch {
+        _ => fail Problem { message: "Invalid defaults. Use timeout, retry, retry_max_wait, max_pages, max_items, max_body_size, cache or output" }
+    }
+    let _ = from_defaults(d)?
+    d
+}
+
+priv fn read_config(path: str) -> Defaults needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return Defaults {} }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536)?
+    let text = data.to_str() catch { _ => fail Problem { message: "Expected UTF-8 settings" } }
+    checked_defaults(text)?
+}
+
+fn config_command(opts: Options) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let w = opts.words
+    if w.len() == 1 || opts.help {
+        std.sys.Stdio.write_out("config path | show | set 'timeout: 10s, retry: 1' [--rsh-config FILE]\n")?
+        return 0
+    }
+    let path = config_path(opts)?
+    if w.len() == 2 && w[1] == "path" {
+        std.sys.Stdio.write_out("${std.text.escape_term_hazards(path)}\n")?
+        return 0
+    }
+    let current = std.json.encode(read_config(path)?)
+    if w.len() == 2 && w[1] == "show" {
+        std.sys.Stdio.write_out("$current\n")?
+        return 0
+    }
+    if w.len() < 3 || w[1] != "set" { fail Problem { message: "Use config path, show or set FIELDS" } }
+    let patch = edit_fields(current, w.slice(2, w.len()))?
+    let updated = checked_defaults(patch)?
+    let dir = std.path.parent(path) catch { _ => fail Problem { message: "Invalid configuration path" } }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(path, std.json.encode(updated))?
+    0
+}

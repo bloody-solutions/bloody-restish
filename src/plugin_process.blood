@@ -1,0 +1,84 @@
+namespace bloody_restish
+
+// Only an explicit install can run a new binary. Never scan the current
+// directory or the shell's search path for executable plugins.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Formatter {
+    path: str,
+    digest: str,
+    formats: Vec<str>,
+}
+
+priv fn plugin_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn plugin_directory() -> str needs { std.sys.Env } fails { Problem } {
+    std.path.join(directory()?, "plugins")
+}
+
+priv fn plugin_file(name: str) -> str needs { std.sys.Env } fails { Problem } {
+    if !plugin_name(name) { fail Problem { message: "Invalid plugin name" } }
+    std.path.join(plugin_directory()?, "$name.json")
+}
+
+priv fn fingerprint(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !std.path.is_abs(path) { fail Problem { message: "Expected an absolute plugin path" } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 128 * 1024 * 1024)?
+    std.enc.hex_str(std.hash.blake3(bytes))
+}
+
+priv fn exchange(mut child: std.sys.PipeChild, data: [u8], limit: u64) -> Vec<u8>
+    needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    child.write_all(data)?
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    while child.read_some(mut bytes)? > 0 {
+        if bytes.len() > limit { fail Problem { message: "Plugin output too large" } }
+    }
+    bytes.into_vec()
+}
+
+priv fn run_plugin(path: str, manifest: bool, input: [u8]) -> Vec<u8>
+    needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command(path)
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    if manifest { std.sys.arg(mut cmd, "--rsh-plugin-manifest") }
+    let child = std.sys.spawn_stdin(cmd)?
+    let result = exchange(mut child, input, if manifest { 65536 } else { 16 * 1024 * 1024 }) catch {
+        err => { child.abort(); fail err }
+    }
+    let exit = child.close_exit()?
+    if exit != (.Code { code: 0 }) { fail Problem { message: "Plugin failed ($exit)" } }
+    result
+}
+
+priv fn decode_manifest(raw: [u8]) -> cbor.Value fails { Problem } {
+    let bad = Problem { message: "Expected a Restish v2 CBOR manifest" }
+    let m = cbor.decode_with(raw, cbor.Options { max_depth: 12, max_items: 4096 }) catch { _ => fail bad }
+    if m.get_text("restish_api_version") != .Some(.Unsigned { v: 2 }) { fail bad }
+    m
+}
+
+priv fn formatter_info(m: cbor.Value) -> (str, Vec<str>) fails { Problem } {
+    let bad = Problem { message: "Expected a named formatter with valid formatter_names" }
+    let .Some(.Text { v: name }) = m.get_text("name") else { fail bad }
+    if !plugin_name(name) { fail bad }
+    let .Some(.Array { items: hooks }) = m.get_text("hooks") else { fail bad }
+    if !hooks.contains(.Text { v: "formatter" }) { fail bad }
+    let .Some(.Array { items: formats }) = m.get_text("formatter_names") else { fail bad }
+    let names: Vec<str> = []
+    for fmt in formats {
+        let .Text { v: f } = fmt else { fail bad }
+        if !plugin_name(f) || names.contains(f) { fail bad }
+        names.push(f.clone())
+    }
+    if names.is_empty() { fail bad }
+    (name.clone(), move names)
+}

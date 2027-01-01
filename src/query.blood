@@ -1,0 +1,79 @@
+namespace bloody_restish
+
+// Split pipes outside JSON strings. Lower shorthand selections to the same
+// operation used for jq select(), preserving an array for following projections.
+priv fn query_steps(filter: str) -> Vec<str> fails { Problem } {
+    let bad = Problem { message: "Invalid query. Try body.items[] | select(.id >= 2) | .name" }
+    if filter.len() > 4096 { fail Problem { message: "Filter exceeds 4096 bytes" } }
+    let steps: Vec<str> = []
+    let start: u64 = 0
+    let bracket: u64 = 0
+    let selected = false
+    let quoted = false
+    let escaped = false
+    for i in 0..filter.len() {
+        let c = filter.byte(i)
+        if escaped { escaped = false; continue }
+        if quoted && c == '\\' { escaped = true; continue }
+        if c == '"' { quoted = !quoted; continue }
+        if quoted { continue }
+        if c == '[' { bracket = i+1 }
+        if c == ']' && bracket > 0 {
+            let expr = filter[bracket..i].trim()
+            let condition = expr.contains("=") || expr.contains(">") || expr.contains("<") || expr.contains(" contains ")
+            if condition || expr.starts_with("-") || expr.contains(":") {
+                let prefix = filter[start..bracket-1].trim()
+                if !prefix.is_empty() { steps.push(move prefix) }
+                if condition { steps.push("select($expr)") }
+                else if expr.starts_with("-") && !expr.contains(":") { steps.push("index($expr)") }
+                else if filter.starts_with(".") { steps.push("slice($expr)") }
+                else { steps.push("range($expr)") }
+                start = i+1
+                selected = true
+            }
+            bracket = 0
+        }
+        if c == '|' {
+            let stage = filter[start..i].trim()
+            if !selected || !stage.is_empty() { steps.push(move stage) }
+            selected = false
+            start = i+1
+        }
+    }
+    if quoted || bracket > 0 { fail bad }
+    let tail = filter[start..filter.len()].trim()
+    if !selected || !tail.is_empty() { steps.push(move tail) }
+    if steps.len() > 16 { fail bad }
+    for step in steps { if step.is_empty() { fail bad } }
+    steps
+}
+
+fn project(body: std.json.Value, filter: str) -> std.json.Value fails { Problem } {
+    if !filter.contains("|") && !filter.contains("(") && !filter.contains("=") && !filter.contains("[-") && !filter.contains(":") &&
+       !filter.contains("<") && !filter.contains(">") && !filter.contains(" contains ") {
+        return project_path(body, filter)?
+    }
+    let steps = query_steps(filter)?
+    let path = ""
+    let each = false
+    let value = body.clone()
+    for i in 0..steps.len() {
+        let step = steps[i].clone()
+        if step.starts_with("map(select(") && step.ends_with("))") { step = step[4..step.len()-1].clone() }
+        let selecting = step.starts_with("select(") && step.ends_with(")")
+        let sorting = step.starts_with("sort_by(") && step.ends_with(")")
+        let slicing = (step.starts_with("range(") || step.starts_with("slice(")) && step.ends_with(")")
+        let indexing = step.starts_with("index(") && step.ends_with(")")
+        if selecting || sorting || slicing || indexing || (i > 0 && (step is "keys" | "length" | "reverse" | "first" | "last" | "sort" | "unique")) {
+            if !path.is_empty() { value = project_path(value, path)?; path = "" }
+            value = query_transform(value, step)?
+            each = selecting || step.starts_with("range(")
+        } else {
+            if path.is_empty() && each && (step.starts_with(".") || step.starts_with("{")) { path = "[]" }
+            if !path.is_empty() { path.push(" | ") }
+            path.push(step)
+        }
+    }
+    if path.is_empty() { return value }
+    project_path(value, path)?
+}

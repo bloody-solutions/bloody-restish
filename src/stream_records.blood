@@ -1,0 +1,82 @@
+namespace bloody_restish
+
+// Keep just the current line/event across reads unless collection was requested.
+priv struct LiveRecords {
+    sse: bool,
+    parser: http.SseParser = http.SseParser.new(),
+    line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    count: u64 = 0,
+    collected: std.bytes.Bytes = std.bytes.Bytes.new(),
+    response: http.ClientResponse,
+}
+
+priv fn sse_record(event: http.SseEvent) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("event", .Str { value: event.event.clone() })
+    if !event.id.is_empty() { obj.push("id", .Str { value: event.id.clone() }) }
+    if event.retry is .Some(ms) { obj.push("retry", std.json.Value.from_u64(ms)) }
+    let data = std.json.Value.parse(event.data) ?? std.json.Value.Str { value: event.data.clone() }
+    obj.push("data", data)
+    obj.finish()
+}
+
+priv fn LiveRecords.emit(mut state: LiveRecords, record: std.json.Value, opts: Options) -> bool
+    needs { std.sys.Stdio } fails { Problem, std.sys.IoError }
+{
+    if opts.collect {
+        let json = record.encode()
+        if state.collected.len() + json.len() + 2 > 8 * 1024 * 1024 {
+            fail Problem { message: "Stream collection exceeds 8 MiB. Lower --rsh-max-items" }
+        }
+        state.collected.push_byte(if state.count == 0 { '[' } else { ',' })
+        state.collected.push_str(json)
+    } else if !opts.silent {
+        // An array is a single stream record, never a batch of independent lines.
+        let selected = if opts.filter.is_empty() || opts.filter == "body" {
+            record.clone()
+        } else if opts.filter is "status" | "headers" || opts.filter.starts_with("headers.") {
+            select_value(state.response, opts.filter)?
+        } else { project(record, opts.filter)? }
+        let line = if opts.output == "lines" {
+            std.text.escape_term_hazards(selected.as_str() ?? selected.encode())
+        } else { selected.encode() }
+        if std.sys.Stdio.is_tty(1) { line = std.text.escape_term_hazards(line) }
+        line.push("\n")
+        std.sys.Stdio.write_out(line)?
+    }
+    state.count += 1
+    opts.max_items > 0 && state.count >= opts.max_items
+}
+
+priv fn feed_records(mut state: LiveRecords, chunk: [u8], done: bool, opts: Options) -> bool
+    needs { std.sys.Stdio } fails { Problem, std.sys.IoError }
+{
+    let at: u64 = 0
+    if state.sse {
+        while at < chunk.len() {
+            let item = state.parser.step(chunk, mut at) catch {
+                http.BadReply { .. } => fail Problem { message: "Invalid or oversized SSE event" }
+            }
+            let .Some(event) = item else { break }
+            if state.emit(sse_record(event), opts)? { return true }
+        }
+        return done
+    }
+    while at < chunk.len() || (done && !state.line.is_empty()) {
+        let end = std.bytes.find_byte(chunk, at, chunk.len(), '\n')
+        if state.line.len() + (end - at) > 8 * 1024 * 1024 {
+            fail Problem { message: "NDJSON line exceeds 8 MiB" }
+        }
+        state.line.push_bytes(chunk[at..end])
+        if end == chunk.len() && !done { break }
+        at = end + 1
+        if std.json.skip_ws(state.line.view_of(), 0) < state.line.len() {
+            let item = std.json.Value.parse_bytes(state.line.view_of()) catch {
+                std.json.Bad { .. } => fail Problem { message: "Invalid NDJSON record ${state.count + 1}" }
+            }
+            if state.emit(item, opts)? { return true }
+        }
+        state.line.clear()
+    }
+    done
+}

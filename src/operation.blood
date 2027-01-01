@@ -1,0 +1,93 @@
+namespace bloody_restish
+
+pub struct Operation {
+    pub method: str,
+    pub path: str,
+    pub query: Map<str, str> = Map.new(),
+}
+
+priv fn doc_text(node: std.json.DocNode, key: str) -> str {
+    let .Some(child) = node.get(key) else { return "" }
+    child.as_str() ?? ""
+}
+
+priv fn doc_flag(node: std.json.DocNode, key: str) -> bool {
+    let .Some(child) = node.get(key) else { return false }
+    child.as_bool() ?? false
+}
+
+// Preserve original wire names. Two names mapping to one flag must use -q.
+fn Operation.collect_query(mut op: Operation, node: std.json.DocNode) {
+    let .Some(list) = node.get("parameters") else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(param) {
+        if doc_text(param, "in") != "query" { continue }
+        let name = doc_text(param, "name")
+        let key = command_name(name)
+        if name.contains("=") || name.len() > 256 || key.is_empty() { continue }
+        if op.query.lookup(key) is .Some(old) && old != name {
+            op.query.insert(move key, "")
+        } else { op.query.insert(move key, move name) }
+    }
+}
+
+fn operation_help(spec: str, name: str) -> str fails { Problem } {
+    let commands = catalogue(spec)?
+    let .Some(op) = commands.lookup(name) else { fail Problem { message: "Unknown API command '$name'" } }
+    let help = "  $name  ${op.method} ${op.path}\n"
+    for key in op.query.keys_view() {
+        let wire = op.query.get(key) ?? ""
+        if !wire.is_empty() { help.push("    --$key VALUE  (-q ${std.text.escape_term_hazards(wire)}=VALUE)\n") }
+    }
+    help
+}
+
+fn named_operation(spec: str, mut opts: Options, mut fields: Vec<str>) -> Operation fails { Problem } {
+    let name = opts.words[1].clone()
+    let commands = catalogue(spec)?
+    let .Some(op) = commands.lookup(name) else { fail Problem { message: "Unknown API command '$name'" } }
+    let end = op.path.split("{").len() + 1
+    let size = opts.words.len()
+    if size > end && (op.method is "POST" | "PUT" | "PATCH") {
+        fields = opts.words.slice(end, size)
+        size = end
+    }
+    for param in opts.parameters {
+        let wire = op.query.get(param.0) ?? ""
+        if wire.is_empty() { fail Problem { message: "Unknown or ambiguous option '--${param.0}' for '$name'. Try -q name=value" } }
+        opts.query.push("$wire=${param.1}")
+    }
+    expand_path(op, name, opts.words.slice(2, size))?
+}
+
+pub fn operations(spec: str) -> str fails { Problem } {
+    let commands = catalogue(spec)?
+    let help = ""
+    commands.for_each { name, op => help.push("  $name  ${op.method} ${op.path}\n") }
+    help
+}
+
+pub fn resolve(spec: str, name: str, params: Vec<str>) -> Operation fails { Problem } {
+    let commands = catalogue(spec)?
+    let .Some(op) = commands.lookup(name) else { fail Problem { message: "Unknown API command '$name'" } }
+    expand_path(op, name, params)?
+}
+
+priv fn expand_path(op: Operation, name: str, params: Vec<str>) -> Operation fails { Problem } {
+    let parts = op.path.split("{")
+    let path = parts[0].clone()
+    let invalid = Problem { message: "Invalid path template for '$name'" }
+    if path.contains("}") { fail invalid }
+    if parts.len() != params.len() + 1 {
+        fail Problem { message: "'$name' expects ${parts.len() - 1} path arguments for ${op.path}" }
+    }
+    for i in 0..params.len() {
+        let pair = parts[i + 1].split_once("}") catch { NotFound {} => fail invalid }
+        if pair.before.is_empty() || pair.after.contains("}") { fail invalid }
+        if params[i].is_empty() { fail Problem { message: "Empty path argument '${pair.before}'" } }
+        std.url.encode_component(mut path, params[i])
+        path.push(pair.after)
+    }
+    if !safe_path(path) { fail invalid }
+    Operation { method: op.method.clone(), path: move path, query: op.query.clone() }
+}

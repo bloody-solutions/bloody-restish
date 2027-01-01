@@ -1,7 +1,7 @@
 namespace bloody_restish
 
 test "a piped request becomes a POST and renders only the selected fields" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/orders", 201, r#"{"data":[{"id":2,"price":12,"private":"hidden"}]}"#)
         std.sys.Stdio.Capture.feed_text(r#"{"sku":2}"#)
         let opts = parse(["example.test/orders", "-f", "body.data[].{id,price}", "-o", "csv", "--expect", "status=201"])?
@@ -14,7 +14,7 @@ test "a piped request becomes a POST and renders only the selected fields" {
 }
 
 test "a named API imports YAML, selects a profile and checks the response" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
         std.sys.Fs.write_atomic("/example.yaml", """
         openapi: 3.1.0
@@ -37,7 +37,7 @@ test "a named API imports YAML, selects a profile and checks the response" {
 }
 
 test "retry transient reads but never replay a POST" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/items", 503, "busy")
         http.ClientStubCtrl.on_post("/items", 503, "busy")
         assert execute(parse(["get", "example.test/items", "--rsh-retry", "2"])?)? == 5
@@ -59,4 +59,38 @@ test "YAML preserves a nested JSON document" {
     let formatted = format_value(std.json.Value.parse(text)?, "yaml", false)?
     assert !formatted.is_empty()
     assert compare_json(text, spec_json(formatted)?, [])?.is_empty()
+}
+
+test "redirects opt in and never forward a credential across origins" {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        for target in ["/from", "/to", "https://other.test/x"] {
+            let h = http.ClientHeaders.new()
+            h.append("Location", target)?
+            let path = if target == "/from" { "/loop" } else if target == "/to" { "/from" } else { "/stop" }
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target { target: path }, 302, move h, []))
+        }
+        http.ClientStubCtrl.on_get("/to", 200, "ok")
+        assert execute(parse(["get", "example.test/from"])?)? == 3
+        assert execute(parse(["-L", "get", "example.test/loop"])?)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "ok"
+        let failed0: Option<u8> = try execute(parse(["-L", "example.test/stop", "-H", "Authorization: Bearer abc"])?)
+        assert failed0.is_none()
+        let failed1: Option<u8> = try execute(parse(["-L", "post", "example.test/from"])?)
+        assert failed1.is_none()
+        assert http.ClientStubCtrl.request_count() == 5
+    }
+}
+
+test "request encodings, limits and retry policy" {
+    let o = parse(["-c", "cbor", "--rsh-retry-max-wait", "2m", "--rsh-retry-unsafe", "--rsh-max-body-size", "2"])?
+    assert o.headers == ["Content-Type: application/cbor"]
+    assert o.retry_wait_ms == 120_000 && o.retry_unsafe
+    let body = encode_body(.Json { data: r#"{"id":42}"# }, o.content)?
+    let req = request(.Post, "example.test", o, move body)?
+    assert req.max_response_bytes == 2 * 1024 * 1024
+    assert req.body is .Bytes { data } && cbor_decode(data)?.encode() == r#"{"id":42}"#
+    assert (try parse(["--rsh-max-body-size", "513"])).is_err()
+    assert (try parse(["-c", "json", "-c", "csv"])).is_err()
+    assert parse(["-o", "auto"])?.output.is_empty()
+    assert parse(["-o", "table", "--rsh-sort-by", "id"])?.sort_by == "id"
 }

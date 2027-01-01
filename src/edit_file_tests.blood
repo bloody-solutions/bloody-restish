@@ -1,0 +1,35 @@
+namespace bloody_restish
+
+test "edit refuses invalid sources and relative editor commands" {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("EDITOR", "vim --flag")
+        let result: Option<str> = try edit_file("{}")
+        assert result.is_none()
+        for body in ["broken", r#"{"k":true,"k":false}"#] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/books/1", 200, body)
+            let response: Option<u8> = try edit(edit_example())
+            assert response.is_none()
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "edit array replacements are explicit" {
+    let source = r#"{"tags":["a","b"]}"#
+    for patch in ["tags[]:x", "tags[0].name: x", "tags[0]  :x"] {
+        assert (try edit_fields(source, [patch.clone()])).is_err()
+    }
+    assert edit_fields(source, [r#"tags:["[c]","d"]"#])? == r#"{"tags":["[c]","d"]}"#
+}
+
+test "edit cleans its private directory even when the editor cannot start" {
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/scratch")?
+        std.sys.Env.Test.set("TMPDIR", "/scratch")
+        std.sys.Env.Test.set("EDITOR", "/missing/editor")
+        let result: Option<str> = try edit_file("{}")
+        assert result.is_none()
+        assert std.sys.Fs.list("/scratch")?.is_empty()
+    }
+}

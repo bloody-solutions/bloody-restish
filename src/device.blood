@@ -1,0 +1,72 @@
+namespace bloody_restish
+
+@derive(std.Json)
+priv struct DeviceGrant {
+    device_code: str,
+    user_code: str,
+    verification_uri: str,
+    expires_in: u64,
+    interval: u64 = 5,
+}
+
+@derive(std.Json)
+priv struct DeviceError { error: str }
+
+priv fn show_device_code(grant: DeviceGrant) needs { std.sys.Stdio } fails { Problem } {
+    let invalid = Problem { message: "Invalid OAuth verification instructions" }
+    let code = grant.user_code
+    if code.is_empty() || code.len() > 128 || grant.device_code.is_empty() ||
+        grant.verification_uri.len() > 2048 || !grant.verification_uri.starts_with("https://") { fail invalid }
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c is '-' | '_' | '.') { fail invalid }
+    }
+    let uri = url_for(grant.verification_uri) catch { _ => fail invalid }
+    if uri.contains(grant.device_code) || code.contains(grant.device_code) { fail invalid }
+    std.sys.Stdio.eprintln("Visit ${std.text.escape_term_hazards(uri)} and enter code $code")
+}
+
+// RFC 8628 public client. The private device code travels only to the token
+// endpoint. The verification page is shown to the user and never opened here.
+priv fn device_grant(opts: Options, endpoint: str, id: str, move form: str) -> http.ClientResponse
+    needs { http.Client, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    if !opts.oauth_device.starts_with("https://") { fail Problem { message: "Device authorisation requires HTTPS" } }
+    let req = oauth_post(url_for(opts.oauth_device)?, move form, opts.timeout_ms)?
+    let start = std.sys.Clock.now()
+    let response = send(req, false)?
+    if response.status != 200 { fail Problem { message: "Device authorisation returned HTTP ${response.status}" } }
+    let invalid = Problem { message: "Invalid OAuth device response" }
+    let grant = response.json<DeviceGrant>() catch { _ => fail invalid }
+    if grant.expires_in == 0 { fail invalid }
+    show_device_code(grant)?
+    let body = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=$id&device_code="
+    std.url.encode_form(mut body, grant.device_code)
+
+    let limit = std.num.min(grant.expires_in, 900) * 1_000_000_000
+    let delay = std.num.clamp(grant.interval, 1, 900)
+    let failed = Problem { message: "Device authorisation failed" }
+    for _ in 0..900 {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= limit || delay * 1_000_000_000 >= limit - elapsed { break }
+        std.time.sleep(std.time.seconds(delay.to_i64()))
+        let now = std.sys.Clock.now() - start
+        if now >= limit || limit - now < 1_000_000 { break }
+        let timeout = std.num.min(opts.timeout_ms, (limit - now) / 1_000_000)
+        let poll = oauth_post(endpoint, body.clone(), timeout)?
+        let result = http.Client.execute(poll) catch {
+            http.ClientError.Request { kind: .Timeout { .. }, .. } => { delay *= 2; continue },
+            _ => fail failed,
+        }
+        if std.sys.Clock.now() - start >= limit { break }
+        if result.status != 200 && result.status != 400 { fail failed }
+        let .Ok(err) = try result.json<DeviceError>() else { return result }
+        match err.error {
+            "authorization_pending" => (),
+            "slow_down" => { delay += 5 },
+            "access_denied" => fail Problem { message: "Device authorisation denied" },
+            "expired_token" => break,
+            _ => fail failed,
+        }
+    }
+    fail Problem { message: "Device authorisation expired or timed out" }
+}

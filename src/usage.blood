@@ -1,0 +1,66 @@
+namespace bloody_restish
+
+fn usage() -> str {
+    """
+    bloody-restish 0.1.0
+
+    bloody-restish [METHOD] URL [FIELDS]    Use the native Blood client
+    bloody-restish api connect NAME URL [--spec FILE]
+    bloody-restish api profile NAME PROFILE BASE_URL [--token-env ENVNAME]
+    bloody-restish api list | sync NAME | inspect NAME | remove NAME
+    bloody-restish NAME [OPERATION [PATH-ARGS...]]
+    bloody-restish diff LEFT RIGHT [--ignore /pointer]...
+
+    bloody-restish bulk init URL | status | list | diff | pull | reset | push
+    bloody-restish csv --encode | --decode
+    bloody-restish mcp serve NAME
+    bloody-restish config path | show | set FIELDS
+    bloody-restish cache list | info | clear
+    bloody-restish plugin list | install FILE | debug FILE | remove NAME
+    bloody-restish edit URL [FIELDS] [--dry-run | --yes]
+    bloody-restish links URL
+    bloody-restish doctor
+    bloody-restish shell completion bash | zsh | fish
+
+    Diff accepts files, HTTP(S) URLs and - for stdin. Exit 0 for equal, 1 for changes.
+
+    Request options
+      --rsh-config FILE   Override request defaults
+      -s ORIGIN           Override the API origin for this request
+      -p PROFILE          Use a saved profile for a named operation
+      --oauth-token-url HTTPS_URL --oauth-client-id-env VAR --oauth-client-secret-env VAR
+      --oauth-device-url HTTPS_URL  Use device authorisation without a client secret
+      --oauth-scope TEXT  Request an OAuth client credentials scope
+      -H 'Name: value'    Add a header (repeatable)
+      -q name=value       Add a query parameter (repeatable)
+      -d DATA             Send text, JSON or - for stdin
+      -c TYPE             json, yaml, cbor, csv, text or a MIME type
+      -f PATH             Select status, headers or a path like body.items[0].name
+      -o FORMAT           auto, raw, json, yaml, cbor, gron, table, csv, lines or ndjson
+      -o plugin:NAME      Use an explicitly installed local formatter
+      --rsh-sort-by KEY   Sort table rows by column
+      --stream            Emit live SSE data or NDJSON records
+      -L, --follow        Follow same-origin redirects on GET and HEAD
+      --rsh-max-body-size N   Response limit in MiB (default 8, 0 selects 100)
+      --rsh-columns LIST  Comma-separated table columns
+      --cache             Cache explicitly public GETs with max-age
+      --rsh-no-cache      Bypass the cache
+      --rsh-no-paginate   Stop after one page
+      --rsh-max-pages N   Maximum same-origin pages (default 25)
+      --rsh-max-items N   Limit collected items
+      --rsh-collect       Collect NDJSON into an array
+      --rsh-retry N       Retry transient HTTP errors on safe reads (up to 5)
+      --rsh-retry-max-wait TIME  Maximum wait per retry (default 30s)
+      --rsh-retry-unsafe  Allow replay of writes with --rsh-retry
+      -t TIME             Timeout in minutes, seconds or ms (default 30s)
+      --expect PATH=JSON  Check a field or status (repeatable, exit 1 on mismatch)
+      --rsh-ca-cert FILE  Use a PEM trust bundle for this invocation
+      -i                  Include HTTP status and headers
+      -v                  Print method, origin, status and sizes to stderr
+      -S                  Suppress response output
+      --rsh-ignore-status-code   Exit successfully even for HTTP errors
+
+    By default a body selects POST, otherwise GET. Use a quoted expression
+    such as 'user.name: Ada, active: true, tags[]: tea' to send JSON.
+    """
+}

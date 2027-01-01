@@ -1,0 +1,100 @@
+namespace bloody_restish
+
+priv fn stream_stub(media: str, data: str, chunk: u64) -> http.ClientRequest
+    needs { http.ClientStubCtrl } fails { http.InvalidHeader }
+{
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", media)?
+    http.ClientStubCtrl.set_chunk_size(chunk)
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 200, move headers, std.bytes.of_str(data)))
+    http.ClientRequest.get("https://local/feed")
+}
+
+test "SSE delivers each parsed event as soon as the blank line arrives" {
+    provide { std.sys.Stdio.Capture } {
+        let state = LiveRecords { sse: true, response: http.ClientResponse { status: 200 } }
+        let opts = Options { max_items: 2 }
+        assert !feed_records(mut state, b": ping\r\nid: 5\nevent: update\ndata: {\"ok\":", false, opts)?
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert !feed_records(mut state, b"true}\r\n\r", false, opts)?
+        let event = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert event.get("event")?.as_str() == .Some("update")
+        assert event.get("id")?.as_str() == .Some("5")
+        assert event.get("data")?.get("ok")?.as_bool() == .Some(true)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert feed_records(mut state, b"\ndata: first\ndata: second\n\ndata: ignored\n\n", false, opts)?
+        let next = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert next.get("data")?.as_str() == .Some("first\nsecond")
+    }
+}
+
+test "SSE filters work across single-byte chunks and stop at the item limit" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = stream_stub("text/event-stream; charset=UTF-8", "data: {\"name\":\"Éire\"}\n\ndata: invalid\n\n", 1)?
+        let opts = Options { max_items: 1, filter: "body.data.name", output: "lines" }
+        assert stream_request(req, opts)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Éire\n"
+        assert http.ClientStubCtrl.open_body_count() == 0
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.contains("Accept")
+        assert sent[0].timeout.total_ms == 0
+    }
+}
+
+test "NDJSON emits one record per line, including arrays and a final line without LF" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = stream_stub("application/x-ndjson", "\r\n[1,2]\n  \n{\"a\":1}\r\ntrue", 3)?
+        assert stream_request(req, Options { output: "ndjson" })? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[1,2]\n{\"a\":1}\ntrue\n"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "NDJSON limit discards the rest of the same network chunk" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = stream_stub("application/jsonl", "{\"name\":\"Tea\"}\nnope\n", 0)?
+        let opts = Options { filter: "body.name", output: "lines", max_items: 1 }
+        assert stream_request(req, opts)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Tea\n"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "stream collection filters the combined array" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = stream_stub("application/ndjson", "{\"a\":1}\n{\"a\":2}\n", 2)?
+        let opts = Options { collect: true, filter: "body[].a", output: "json" }
+        assert stream_request(req, opts)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[1,2]\n"
+    }
+}
+
+test "malformed stream records close the response and preserve earlier output" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = stream_stub("application/x-ndjson", "1\ninvalid\n", 2)?
+        let result: Option<u8> = try stream_request(req, Options {})
+        assert result.is_none()
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\n"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "unsupported streaming options fail before any request" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = http.ClientRequest.get("https://local/feed")
+        for opts in [Options { output: "table" }, Options { cache: true }, Options { retries: 1 }] {
+            let code: Option<u8> = try stream_request(req, opts)
+            assert code.is_none()
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "HTTP error responses retain body and exit status in stream mode" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        http.ClientStubCtrl.on_get("/feed", 503, "busy")
+        assert stream_request(http.ClientRequest.get("https://local/feed"), Options {})? == 5
+        assert std.sys.Stdio.Capture.stdout_text()? == "busy"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}

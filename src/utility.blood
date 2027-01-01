@@ -64,8 +64,9 @@ fn links(opts: Options) -> u8 needs { http.Client, std.sys.Stdio } fails { Probl
     let resp = send(req, opts.verbose)?
     if resp.is_ok() {
         let data = link_targets(req.url, resp.headers)?
+        resp.headers.set("Content-Type", "application/json") catch { _ => fail Problem { message: "Cannot set link type" } }
         resp.body = std.bytes.of_str("$data\n")
     }
-    if !opts.silent { render(resp, opts.filter, opts.output, opts.include, opts.columns)? }
+    if !opts.silent { render(resp, opts.filter, opts.output, opts.include, opts.columns, opts.sort_by)? }
     status_code(resp.status, opts.ignore_status)
 }

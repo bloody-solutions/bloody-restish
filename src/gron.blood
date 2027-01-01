@@ -1,0 +1,38 @@
+namespace bloody_restish
+
+priv fn gron_key(key: str) -> str {
+    let simple = !key.is_empty()
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !(std.text.is_ascii_alpha(b) || b == '_' || b == '$' || (i > 0 && std.text.is_ascii_digit(b))) {
+            simple = false
+            break
+        }
+    }
+    if simple { ".$key" } else { "[${std.json.encode(key)}]" }
+}
+
+// Emit assignments in lexical key order so results remain stable across servers.
+priv fn gron_item(item: std.json.Value, path: str, mut out: str) fails { Problem } {
+    let value = if item.is_object() { "{}" } else if item.is_array() { "[]" } else { item.encode() }
+    if out.len() + path.len() + value.len() + 5 > 16_777_216 {
+        fail Problem { message: "Gron output exceeds 16 MiB" }
+    }
+    out.push("$path = $value;\n")
+    if item is .Object { keys, values } {
+        let order: Vec<u64> = []
+        for i in 0..keys.len() { order.push(i) }
+        order.sort_by { a, b => std.text.cmp(keys.get(a), keys.get(b)) }
+        for i in order {
+            gron_item(values.get(i), "$path${gron_key(keys.get(i))}", mut out)?
+        }
+    } else if item is .List { items } {
+        for i in 0..items.len() { gron_item(items.get(i), "$path[$i]", mut out)? }
+    }
+}
+
+priv fn gron(value: std.json.Value) -> str fails { Problem } {
+    let out = ""
+    gron_item(value, "json", mut out)?
+    out
+}

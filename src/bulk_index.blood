@@ -1,0 +1,98 @@
+namespace bloody_restish
+
+// The checkout has one metadata record and a saved baseline per resource.
+// Only explicitly requested filenames may create or delete remote resources.
+@derive(std.Json)
+priv struct BulkCheckout { url: str, filter: str, template: str }
+
+@derive(std.Json)
+priv struct BulkResource { url: str, version: str }
+
+@derive(std.Json)
+priv struct BulkSnapshot {
+    resource: BulkResource,
+    etag: str,
+    modified: str,
+    body: str,
+}
+
+priv fn bulk_safe(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_digit(c) || std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c)
+            || c is '-' | '_' | '.' | '~' | '%') { return false }
+    }
+    true
+}
+
+priv fn bulk_filename(base: str, url: str) -> str fails { Problem } {
+    let bad = Problem { message: "Expected a safe resource URL on the collection origin" }
+    let source = std.url.parse(base) catch { _ => fail bad }
+    let link = std.url.parse(url) catch { _ => fail bad }
+    if source.origin() != link.origin() || link.href() != url || !link.userinfo.is_empty()
+        || link.query.is_some() || link.fragment.is_some() || url == base { fail bad }
+    let parts = link.path.split("/")
+    let id = parts[parts.len() - 1]
+    if !bulk_safe(id) || id.len() > 195 { fail bad }
+    "$id.json"
+}
+
+priv fn bulk_key(item: std.json.Value, names: Vec<str>) -> str {
+    for name in names {
+        if item.get_view(name) is .Some(field) && (field.is_number() || field.is_str()) {
+            return field.as_str() ?? field.encode()
+        }
+    }
+    ""
+}
+
+priv fn bulk_template(pattern: str, item: std.json.Value) -> str fails { Problem } {
+    let href = ""
+    let pos: u64 = 0
+    while (try pattern.find_from("{", pos)) is .Ok(open) {
+        let end = pattern.find_from("}", open + 1) ?? pattern.len()
+        if end == pattern.len() { fail Problem { message: "Unclosed URL template" } }
+        let value = bulk_key(item, [pattern[open + 1..end].clone()])
+        if value.is_empty() || value is "." | ".." { fail Problem { message: "Invalid URL template value" } }
+        href.push(pattern[pos..open])
+        std.url.encode_component(mut href, value)
+        if href.len() > 8192 { fail Problem { message: "Resource URL too long" } }
+        pos = end + 1
+    }
+    href.push(pattern[pos..pattern.len()])
+    href
+}
+
+priv fn bulk_index(checkout: BulkCheckout, opts: Options) -> Map<str, BulkResource>
+    needs { http.Client, std.sys.Stdio } fails { Problem } {
+    let resp = send(request(.Get, checkout.url, opts, .Empty)?, opts.verbose)?
+    if !resp.is_ok() { fail Problem { message: "Collection returned HTTP ${resp.status}" } }
+    let list = select_value(resp, checkout.filter)?
+    let .List { items } = list else { fail Problem { message: "Expected a collection array. Try -f body.items" } }
+    if items.len() > 10000 { fail Problem { message: "Bulk limit is 10000 items" } }
+    let result: Map<str, BulkResource> = Map.new()
+    let names: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let raw = bulk_key(item, ["url", "uri", "self", "link"])
+        if raw.is_empty() { raw = bulk_template(checkout.template, item)? }
+        if raw.is_empty() || raw.len() > 8192 || raw.contains("\\") {
+            fail Problem { message: "Each item needs a URL or --url-template" }
+        }
+        for segment in raw.split("/") {
+            let decoded = ""
+            std.url.decode_segment(segment, mut decoded) catch { _ => fail Problem { message: "Invalid URL escape" } }
+            if decoded == ".." || decoded.contains("/") || decoded.contains("\\") {
+                fail Problem { message: "Resource URL contains an unsafe path segment" }
+            }
+        }
+        let link = std.url.resolve(checkout.url, raw) catch { _ => fail Problem { message: "Invalid resource URL" } }
+        let url = link.href()
+        let path = bulk_filename(checkout.url, url)?
+        if !names.insert(std.text.ascii_lower_str(path)) { fail Problem { message: "Duplicate bulk filename $path" } }
+        let version = bulk_key(item, ["version", "etag", "last_modified", "lastModified", "modified"])
+        result.insert(move path, BulkResource { url, version })
+    }
+    result
+}

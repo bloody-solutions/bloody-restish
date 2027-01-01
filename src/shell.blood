@@ -2,18 +2,19 @@ namespace bloody_restish
 
 // Only static words are embedded. Completing a command never loads credentials or calls an API.
 priv fn completion_script(name: str) -> str fails { Problem } {
-    let commands = "api bulk cache csv diff doctor links mcp plugin shell help version get head post put patch delete options query"
+    let commands = "api bulk cache config csv diff doctor edit links mcp plugin shell help version get head post put patch delete options query"
     let children: Vec<(str, str)> = [
         ("api", "connect list inspect sync remove profile"),
         ("bulk", "init list status diff pull reset push"),
         ("cache", "clear list info"),
+        ("config", "path show set"),
         ("mcp", "serve"),
-        ("plugin", "list"),
+        ("plugin", "list install debug remove"),
         ("shell", "completion"),
     ]
-    let formats = "raw json yaml table csv lines ndjson"
-    let flags = "-h --help --help-all --version -i --include -S --rsh-silent -v --rsh-verbose --rsh-status --rsh-headers --rsh-ignore-status-code --rsh-no-paginate --rsh-collect --cache --rsh-no-cache --remote --force"
-    let options = "-H --header --rsh-header -c --rsh-content-type -q --query --rsh-query -f --filter --rsh-filter -o --output --rsh-output-format -t --timeout --rsh-timeout -d --data -p --rsh-profile --token-env --oauth-token-url --oauth-client-id-env --oauth-client-secret-env --oauth-scope --expect --rsh-ca-cert --rsh-columns --rsh-max-pages --rsh-max-items --rsh-retry --rsh-filter-lang --url-template -m --match --spec --ignore"
+    let formats = "auto raw json yaml cbor gron table csv lines ndjson"
+    let flags = "-h --help --help-all --version -i --include -S --rsh-silent -v --rsh-verbose --rsh-status --rsh-headers --rsh-ignore-status-code --rsh-no-paginate --rsh-collect --cache --rsh-no-cache --remote --force --stream --dry-run --no-editor -y --yes -L --follow --rsh-retry-unsafe"
+    let options = "-H --header --rsh-header -c --rsh-content-type -q --query --rsh-query -f --filter --rsh-filter -o --output --rsh-output-format -t --timeout --rsh-timeout -d --data -p --rsh-profile --token-env --rsh-config -s --rsh-server --oauth-device-url --oauth-token-url --oauth-client-id-env --oauth-client-secret-env --oauth-scope --expect --rsh-ca-cert --rsh-columns --rsh-sort-by --rsh-max-body-size --rsh-retry-max-wait --rsh-max-pages --rsh-max-items --rsh-retry --rsh-filter-lang --url-template -m --match --spec --ignore"
 
     if name == "fish" {
         let out = "complete -c bloody-restish -f\ncomplete -c bloody-restish -n 'test (count (commandline -opc)) -eq 1' -a '$commands'\n"
