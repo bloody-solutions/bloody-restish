@@ -1,9 +1,33 @@
-# CLI benchmarks
+# CLI compatibility and benchmarks
 
-Bloody Restish had lower median and p95 times on all four workloads in
-the completed run. The 1,000-item case showed the most variation for
-Bloody Restish, with p95 at 3.3 times the median. Restish measured 2.0
-times its median on that case.
+## CLI compatibility
+
+The pre-change Blood build passed 36 of the 116 cases. The updated
+Blood build and Go Restish 2.3.0 each passed 116 of 116. The tests cover
+[HTTP methods, status codes and jq](cases.blood), [operator and stream
+semantics](extra.blood), [shorthand, gzip, deflate, SSE and NDJSON](content.blood).
+
+```sh
+make check-fixtures
+make compare RESTISH=/absolute/path/to/restish
+```
+
+The first command runs offline in CI. The second runs both executables
+against the same expected results on loopback. Each gets an isolated
+temporary home. The harness checks the HTTP request line, process exit
+code and stdout. It compares JSON values independent of whitespace and
+object key order, preserving number spelling and array order. Raw, lines
+and NDJSON output must match byte for byte.
+
+These are selected examples. They do not establish compatibility for the
+entire jq language, diagnostic text, configuration, TLS, OAuth or plugins.
+The Blood client does not invoke Restish or an external jq executable.
+
+## Timing
+
+Bloody Restish had lower median and p95 times on the four workloads below.
+The 100,000-item case took 23.1 ms at the median and 40.1 ms at p95 for
+Bloody Restish. The Go client took 161.9 ms and 362.8 ms respectively.
 
 We wanted to reduce the wait for a single command in a shell script. We
 measured elapsed time from process launch through exit and output capture.
@@ -16,14 +40,14 @@ All times are in microseconds per invocation. Lower is faster.
 
 | Workload | Bloody Restish median | Restish median | Bloody Restish p95 | Restish p95 |
 | --- | ---: | ---: | ---: | ---: |
-| `--version` | 1,114 | 20,949 | 1,666 | 29,234 |
-| GET and filter 1 item | 1,382 | 18,787 | 2,248 | 27,013 |
-| GET and filter 1,000 items | 1,858 | 22,443 | 6,116 | 45,927 |
-| GET and filter 100,000 items | 23,784 | 142,087 | 31,401 | 377,140 |
+| `--version` | 1,011 | 18,563 | 1,516 | 31,582 |
+| GET and filter 1 item | 1,559 | 23,410 | 3,840 | 86,658 |
+| GET and filter 1,000 items | 1,619 | 19,603 | 2,884 | 23,529 |
+| GET and filter 100,000 items | 23,120 | 161,919 | 40,136 | 362,760 |
 
-These are single-run results on shared hardware. A second run stopped
-during the largest workload when Restish reached the harness timeout.
-The table excludes that incomplete run.
+These are single-run results on shared hardware. On an earlier run Go
+Restish hit the harness timeout on the largest input. The table shows
+the latest complete run.
 
 - Bloody Restish 0.1.0, release build with Blood 0.0.30 and Clang 19.1.7.
 - [Restish 2.3.0](https://github.com/rest-sh/restish/releases/tag/v2.3.0), Linux x86-64 release binary.
@@ -35,14 +59,7 @@ The table excludes that incomplete run.
 Use the two versions above and start in the repository root.
 
 ```sh
-make
-mkdir -p build
-cd bench
-blood check
-blood lint
-blood test
-blood build --release -o ../build/bench
-cd ..
+make bloody-restish build/bench
 ./build/bench ./bloody-restish /absolute/path/to/restish
 ```
 

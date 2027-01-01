@@ -1,0 +1,77 @@
+namespace bench
+
+// Ignore object order and whitespace, keep array order and exact number tokens.
+fn same_value(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.kind() != b.kind() || a.len() != b.len() { return false }
+    if a is .Object { keys, values } {
+        let seen: Set<str> = Set.new()
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if seen.contains(key) { return false }
+            let _ = seen.insert(key.clone())
+            let .Some(other) = b.get_view(key) else { return false }
+            if !same_value(values.get(i), other) { return false }
+        }
+        return true
+    }
+    if a is .List { items } {
+        for i in 0..items.len() {
+            let .Some(other) = b.at_view(i) else { return false }
+            if !same_value(items.get(i), other) { return false }
+        }
+        return true
+    }
+    a.encode() == b.encode()
+}
+
+fn same_json(expected: str, actual: str) -> bool {
+    let a = std.json.Value.parse(expected) catch { std.json.Bad { .. } => return false }
+    let b = std.json.Value.parse(actual) catch { std.json.Bad { .. } => return false }
+    same_value(a, b)
+}
+
+test "compare JSON structurally, preserving types and rejecting invalid output" {
+    assert same_json("{\"x\":1,\"y\":[true]}", " { \"y\": [true], \"x\":1 }\n")
+    assert !same_json("[1,2]", "[2,1]")
+    assert !same_json("1", "\"1\"")
+    assert !same_json("null", "")
+    assert !same_json("not-json", "not-json")
+    assert !same_json("{\"x\":1}", "{\"x\":1,\"x\":1}")
+    assert !same_json("9007199254740993", "9007199254740992")
+}
+
+fn matches(c: Case, result: std.sys.Output) -> bool {
+    if result.status != (.Code { code: c.code }) { return false }
+    if c.output == "json" { return same_json(c.expected, result.stdout) }
+    result.stdout == c.expected
+}
+
+test "matching validates HTTP exit class and exact shell output" {
+    let c = Case { filter: "status", code: 4, status: "404 Not Found", expected: "404" }
+    let result = std.sys.Output { status: .Code { code: 4 }, stdout: "404\n", stderr: "" }
+    assert matches(c, result)
+    result.status = .Code { code: 0 }
+    assert !matches(c, result)
+    let line = Case { output: "lines", expected: "404\n" }
+    assert matches(line, result)
+    result.stdout = "404"
+    assert !matches(line, result)
+}
+
+test "the comparison matrix has independent valid expectations" {
+    let checks = cases()
+    assert checks.len() >= 100
+    for c in checks {
+        if c.output == "json" { let _ = std.json.Value.parse(c.expected)? }
+    }
+}
+
+test "the two clients do not inherit ambient credentials or config" {
+    let cmd = cli("tool", ["get"], "/sandbox")
+    assert cmd.timeout_ns == 10_000_000_000
+    assert cmd.cwd == "/sandbox"
+    let .Some(env) = cmd.env else { assert false; return }
+    assert env.contains("HOME=/sandbox")
+    assert env.contains("XDG_CONFIG_HOME=/sandbox/config")
+    assert env.contains("XDG_CACHE_HOME=/sandbox/cache")
+}

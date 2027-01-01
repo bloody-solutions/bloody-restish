@@ -1,0 +1,87 @@
+namespace bench
+
+fn sample() -> str {
+    let body = "{\"items\":[{\"id\":1,\"name\":\"Tea\",\"price\":2,\"group\":\"hot\"},"
+    body.push("{\"id\":2,\"name\":\"Juice\",\"price\":3,\"group\":\"cold\"},")
+    body.push("{\"id\":3,\"name\":\"Coffee\",\"price\":4,\"group\":\"hot\"}],\"active\":true,\"note\":null}")
+    body
+}
+
+fn jq(filter: str, expected: str) -> Case {
+    Case { filter: filter.clone(), expected: expected.clone(), language: "jq" }
+}
+
+fn cases() -> Vec<Case> {
+    let checks: Vec<Case> = [
+        jq(".body.items | map(.price) | add", "9"),
+        jq(".body.items[] | .name", "[\"Tea\",\"Juice\",\"Coffee\"]"),
+        jq(".body.items[] | select(.id == 1) | .name", "\"Tea\""),
+        jq(".body.items[] | select(.id == 8)", "null"),
+        jq(".body | {active, count: (.items | length)}", "{\"active\":true,\"count\":3}"),
+        jq(".status", "200"),
+        jq(".headers[\"X-Trace\"]", "\"demo\""),
+        jq("keys", "[\"body\",\"headers\",\"headers_all\",\"links\",\"proto\",\"status\"]"),
+        jq(".headers_all[\"X-Trace\"]", "[\"demo\"]"),
+        jq(".links", "{}"),
+        jq(".proto", "\"HTTP/1.1\""),
+        jq(".body.items | group_by(.group) | map(length)", "[1,2]"),
+        jq(".body.items | group_by(.group) | map({group: .[0].group, total: (map(.price) | add)})",
+           "[{\"group\":\"cold\",\"total\":3},{\"group\":\"hot\",\"total\":6}]"),
+        jq(".body.items | map(select(.price > 2) | .name)", "[\"Juice\",\"Coffee\"]"),
+        jq(".body.items | map(select(.group == \"hot\")) | map(.price) | add", "6"),
+        jq("[.body.items[] | select(.id == 3) | .price]", "[4]"),
+        jq(".body.items[0] | {id, label: .name}", "{\"label\":\"Tea\",\"id\":1}"),
+        jq(".body.items[0:2] | map(.id)", "[1,2]"),
+        jq(".body.items[-1].id", "3"),
+        jq(".body.items | first | .id", "1"),
+        jq(".body.items | last | .price", "4"),
+        jq(".body.items | sort_by(.name) | map(.id)", "[3,2,1]"),
+        jq(".body.items | min_by(.price) | .id", "1"),
+        jq(".body.items | max_by(.price) | .id", "3"),
+        jq(".body.items | map(.group) | unique", "[\"cold\",\"hot\"]"),
+        jq(".body.items | map(.name) | sort | reverse", "[\"Tea\",\"Juice\",\"Coffee\"]"),
+        jq(".body.items | keys", "[0,1,2]"),
+        jq(".body | keys", "[\"active\",\"items\",\"note\"]"),
+        jq(".body.note // \"none\"", "\"none\""),
+        jq(".body.missing // 42", "42"),
+        jq(".body.active // false", "true"),
+        jq(".body | type", "\"object\""),
+        jq(".body.note | type", "\"null\""),
+        jq(".body.items | type", "\"array\""),
+        jq(".body.active | type", "\"boolean\""),
+        jq(".body.items[0].price | type", "\"number\""),
+        jq(".body.items[0].name | type", "\"string\""),
+        jq(".body.items | map(.price * 2 + 1)", "[5,7,9]"),
+        jq(".body.items[1].price / 2", "1.5"),
+        jq(".body.items[0].price - 3", "-1"),
+        jq(".body.items | map(.id % 2)", "[1,0,1]"),
+        jq(".body.items | map(.name | length)", "[3,5,6]"),
+        jq(".body.items | map(.name) | join(\",\")", "\"Tea,Juice,Coffee\""),
+        jq(".body.items | map(.name | ascii_upcase)", "[\"TEA\",\"JUICE\",\"COFFEE\"]"),
+        jq(".body.items[0].name | startswith(\"Te\")", "true"),
+        jq(".body | has(\"note\")", "true"),
+        jq(".body.items | map(.id > 2) | any", "true"),
+        jq(".body.items | map(.id > 2) | all", "false"),
+        jq(".body.items | map(.id) | tojson | fromjson", "[1,2,3]"),
+        Case { filter: "status", status: "404 Not Found", code: 4, expected: "404" },
+        Case { filter: "headers.X-Trace", expected: "\"demo\"" },
+        Case { filter: "body.items[].name", expected: "[\"Tea\",\"Juice\",\"Coffee\"]" },
+        Case { filter: "body.items[1].id", language: "shorthand", expected: "2" },
+        Case { filter: "body.items[0:1].id", expected: "[1,2]" },
+        Case { filter: "body.items[price > 2].name", expected: "[\"Juice\",\"Coffee\"]" },
+        Case { filter: "body.items[].name", output: "lines", expected: "Tea\nJuice\nCoffee\n" },
+        Case { filter: "body.items[].name", output: "ndjson", expected: "\"Tea\"\n\"Juice\"\n\"Coffee\"\n" },
+        Case { filter: "body.items[1].name", output: "lines", expected: "Juice\n" },
+        Case { expected: sample() },
+        Case { output: "", expected: sample() },
+        Case { method: "head", filter: "status", expected: "200" },
+        Case { method: "post", filter: "status", status: "201 Created", expected: "201" },
+        Case { method: "put", filter: "body.active", expected: "true" },
+        Case { method: "patch", filter: "body.items[0].id", expected: "1" },
+        Case { method: "delete", filter: "body.items[].price", expected: "[2,3,4]" },
+        Case { method: "options", filter: "headers.Content-Type", expected: "\"application/json\"" },
+    ]
+    for c in extra_cases() { checks.push(c.clone()) }
+    for c in content_cases() { checks.push(c.clone()) }
+    checks
+}
