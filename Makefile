@@ -36,9 +36,23 @@ csv-plugin: bloody-restish
 
 # Each package has its own build graph. Reuse the release binaries for protocol checks.
 .PHONY: ci check-bench check-plugins
-ci: check check-signer check-bench check-plugins check-redact
+ci: check check-signer check-fixtures check-plugins check-redact
 
-check-bench:
+.PHONY: check-fixtures compare
+RESTISH ?= $(shell command -v restish)
+
+build/bench: bench $(wildcard bench/*.blood) Makefile
+	mkdir -p build
+	cd bench && blood build --release -o ../build/bench
+
+check-fixtures: check-bench bloody-restish
+	./build/bench --fixtures ./bloody-restish
+
+compare: build/bench bloody-restish
+	test -n "$(RESTISH)" || { echo "Set RESTISH to the path to Restish 2.3.0" >&2; exit 2; }
+	./build/bench --compare ./bloody-restish "$(RESTISH)"
+
+check-bench: build/bench
 	cd bench && blood check && blood lint && blood test --engine native
 
 check-plugins: csv-plugin signer redact

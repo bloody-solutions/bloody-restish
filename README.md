@@ -25,7 +25,7 @@ Each `--expect` takes a path and a JSON value. A mismatch exits with 1 and ident
 
 ```sh
 bloody-restish https://example.org/health -S --expect status=200 --expect 'body.ready=true'
-bloody-restish https://example.org/items -f '.body.items[] | select(.price < 10) | .name' -o lines
+bloody-restish https://example.org/items -f '.body.items | map(.price) | add' -o json
 ```
 
 Compare saved JSON, live URLs or a pipe. The diff prints changed paths without their values. Try this offline.
@@ -51,11 +51,11 @@ bloody-restish --stream https://example.org/events -f body.data.name -o lines --
 
 `edit` previews changed paths with `--dry-run`. Without it, review the confirmation before a conditional PUT. The client uses ETag or Last-Modified. Only use `--force` when you accept overwriting a resource without a validator. Omit the fields to use an absolute executable path in `EDITOR`.
 
-Use `-c json`, `yaml`, `csv` or `cbor` to encode structured input. Redirecting a single unfiltered response preserves the body bytes. Output formats include raw, JSON, YAML, CBOR, gron, CSV, table, TOON, image, lines and NDJSON. Use `--stream` to read SSE or NDJSON as it arrives. SSE events expose `event`, `data` and any `id` or `retry`.
+Use `-c json`, `yaml`, `csv` or `cbor` to encode structured input. Redirecting a single unfiltered response preserves the body bytes. Output formats include raw, JSON, YAML, CBOR, gron, CSV, table, TOON, image, lines and NDJSON. Use `--stream` for live SSE or NDJSON. Finite streams also support record filters with `-o lines` or `-o ndjson`. SSE events expose `event`, `data` and any `id` or `retry`.
 
-JSON arrays follow same-origin next links for up to 25 pages. Use `--rsh-no-paginate` to stop after one. Use `-L` for same-origin GET and HEAD redirects. HTTP 3xx, 4xx and 5xx responses exit with 3, 4 and 5. Override with `--rsh-ignore-status-code` or check an expected status explicitly.
+JSON arrays follow same-origin next links for up to 25 pages. Use `--rsh-no-paginate` to stop after one. Bodyless GET and HEAD requests follow same-origin redirects by default. Use `--no-follow` to inspect a redirect. HTTP 3xx, 4xx and 5xx responses exit with 3, 4 and 5. Override with `--rsh-ignore-status-code` or check an expected status explicitly.
 
-Use `--cache` for public GETs with explicit freshness. Inspect with `cache info` or clear with `cache clear`. Use `--rsh-retry N` to retry transient statuses on reads. Adding `--rsh-retry-unsafe` can repeat writes.
+Use `--cache` for public GETs with explicit freshness. Inspect with `cache info` or clear with `cache clear`. Bodyless GET and HEAD requests retry transient failures twice. Use `--rsh-retry 0` to disable retries. `--rsh-retry-max-wait` caps server-requested delays at 5 minutes by default. `--rsh-retry-unsafe` can repeat writes.
 
 ## Connect an API
 
@@ -69,7 +69,7 @@ bloody-restish shop get-item 42 -p staging
 
 For `/items/{id}`, `getItem` becomes `get-item`. Without an ID use `get-items-id`. The client also reads `x-cli-name` and `x-cli-aliases`. Supply path arguments in template order. A declared query parameter such as `pageSize` becomes `--page-size`. Use `-q pageSize=10` for names that clash with built-in flags.
 
-Without `--spec`, connect and sync fetch `openapi.json` below the base URL. Supply a local file or same-origin URL for OpenAPI 3.x JSON or YAML. Repeat `--spec` when syncing a custom source. The chosen base takes precedence over servers in the document.
+Without `--spec`, connect and sync check the root response for up to three same-origin `Link` targets with `rel=service-desc`, then try `openapi.json` below the base URL. Supply a local file or same-origin URL for OpenAPI 3.x JSON or YAML. Repeat `--spec` when syncing a custom source. The chosen base takes precedence over servers in the document.
 
 Profiles store only the token variable name. Use `-p` or `RSH_PROFILE` to select one. For OAuth, set `--oauth-token-url URL` and `--oauth-client-id-env CLIENT_ID`. Add `--oauth-client-secret-env CLIENT_SECRET` for client credentials, `--oauth-device-url URL` for device clients or `--oauth-authorize-url URL` for [PKCE](tls/README.md). Tokens last one invocation.
 
@@ -91,10 +91,10 @@ Run `make csv-plugin`, then `bloody-restish plugin install ./build/restish-csv` 
 
 ## Compatibility
 
-This is an independent implementation targeting [Restish 2.3.0](https://github.com/rest-sh/restish/releases/tag/v2.3.0). Full parity is still in progress.
+This is an independent implementation targeting [Restish 2.3.0](https://github.com/rest-sh/restish/releases/tag/v2.3.0). See [what the comparison suite tests](bench/README.md#cli-compatibility). Full parity is still in progress.
 
-- Filters cover projections, comparisons, slices, sorting and a subset of jq pipelines. Arbitrary jq expressions are unsupported.
-- Buffered responses default to 8 MiB. Change this with `--rsh-max-body-size`. Collected pages and streams are capped at 8 MiB.
+- Choose `--rsh-filter-lang jq` or `shorthand` to override detection. The [native jq subset](FILTERS.md) includes grouping, arithmetic and streams. It does not cover the full language.
+- Buffered responses default to 100 MiB. `--rsh-max-body-size` limits wire and decoded bytes for gzip, deflate and zstd. Explicit `Accept-Encoding` and range requests preserve wire bytes. Collected pages and streams are capped at 8 MiB.
 - Local settings and bulk snapshots have their own formats. Bulk runs sequentially. Imported API security schemes require [explicit credential bindings](tls/README.md).
 - Only TLS 1.3 is supported. Server verification is mandatory. Remote plugin installation, the full Restish config schema and persistent OAuth token storage are unsupported.
 - Generate static completions with `shell completion bash`, `zsh` or `fish`. Preview `shell setup zsh --dry-run` before applying with `--yes`.
