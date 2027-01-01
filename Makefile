@@ -3,7 +3,7 @@ all: bloody-restish
 
 # Only the generated workspace is changed. The package cache stays pristine.
 build/native/.ready: src native tls prepare $(wildcard src/*.blood native/*.blood tls/*.blood prepare/*.blood) package.blood package.lock Makefile
-	blood pkg fetch --frozen
+	blood pkg fetch
 	test ! -L build && test ! -L build/native
 	rm -rf build/native/app build/native/pkg
 	cd prepare && blood run
