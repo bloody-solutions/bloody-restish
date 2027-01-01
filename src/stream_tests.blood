@@ -29,7 +29,7 @@ test "SSE delivers each parsed event as soon as the blank line arrives" {
 }
 
 test "SSE filters work across single-byte chunks and stop at the item limit" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Capture } {
         let req = stream_stub("text/event-stream; charset=UTF-8", "data: {\"name\":\"Éire\"}\n\ndata: invalid\n\n", 1)?
         let opts = Options { max_items: 1, filter: "body.data.name", output: "lines" }
         assert stream_request(req, opts)? == 0
@@ -42,7 +42,7 @@ test "SSE filters work across single-byte chunks and stop at the item limit" {
 }
 
 test "NDJSON emits one record per line, including arrays and a final line without LF" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Capture } {
         let req = stream_stub("application/x-ndjson", "\r\n[1,2]\n  \n{\"a\":1}\r\ntrue", 3)?
         assert stream_request(req, Options { output: "ndjson" })? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "[1,2]\n{\"a\":1}\ntrue\n"
@@ -51,7 +51,7 @@ test "NDJSON emits one record per line, including arrays and a final line withou
 }
 
 test "NDJSON limit discards the rest of the same network chunk" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Capture } {
         let req = stream_stub("application/jsonl", "{\"name\":\"Tea\"}\nnope\n", 0)?
         let opts = Options { filter: "body.name", output: "lines", max_items: 1 }
         assert stream_request(req, opts)? == 0
@@ -61,7 +61,7 @@ test "NDJSON limit discards the rest of the same network chunk" {
 }
 
 test "stream collection filters the combined array" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Capture } {
         let req = stream_stub("application/ndjson", "{\"a\":1}\n{\"a\":2}\n", 2)?
         let opts = Options { collect: true, filter: "body[].a", output: "json" }
         assert stream_request(req, opts)? == 0
@@ -70,7 +70,7 @@ test "stream collection filters the combined array" {
 }
 
 test "malformed stream records close the response and preserve earlier output" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Capture } {
         let req = stream_stub("application/x-ndjson", "1\ninvalid\n", 2)?
         let result: Option<u8> = try stream_request(req, Options {})
         assert result.is_none()
@@ -80,7 +80,7 @@ test "malformed stream records close the response and preserve earlier output" {
 }
 
 test "unsupported streaming options fail before any request" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Capture } {
         let req = http.ClientRequest.get("https://local/feed")
         for opts in [Options { output: "table" }, Options { cache: true }, Options { retries: 1, retry_explicit: true }] {
             let code: Option<u8> = try stream_request(req, opts)
@@ -91,7 +91,7 @@ test "unsupported streaming options fail before any request" {
 }
 
 test "HTTP error responses retain body and exit status in stream mode" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Capture } {
         http.ClientStubCtrl.on_get("/feed", 503, "busy")
         assert stream_request(http.ClientRequest.get("https://local/feed"), Options {})? == 5
         assert std.sys.Stdio.Capture.stdout_text()? == "busy"

@@ -71,9 +71,9 @@ For `/items/{id}`, `getItem` becomes `get-item`. Without an ID use `get-items-id
 
 Without `--spec`, connect and sync check the root response for up to three same-origin `Link` targets with `rel=service-desc`, then try `openapi.json` below the base URL. Supply a local file or same-origin URL for OpenAPI 3.x JSON or YAML. Repeat `--spec` when syncing a custom source. The chosen base takes precedence over servers in the document.
 
-Profiles store only the token variable name. Use `-p` or `RSH_PROFILE` to select one. For OAuth, set `--oauth-token-url URL` and `--oauth-client-id-env CLIENT_ID`. Add `--oauth-client-secret-env CLIENT_SECRET` for client credentials, `--oauth-device-url URL` for device clients or `--oauth-authorize-url URL` for [PKCE](tls/README.md). Tokens last one invocation.
+Profiles store only the token variable name. Use `-p` or `RSH_PROFILE` to select one. For OAuth, set `--oauth-token-url URL` and `--oauth-client-id-env CLIENT_ID`. Add `--oauth-client-secret-env CLIENT_SECRET` for client credentials, `--oauth-device-url URL` for device clients or `--oauth-authorize-url URL` for [PKCE](tls/README.md). Named operations cache tokens by default. See [token storage and logout](tls/README.md#token-storage-and-logout).
 
-Run `config set 'timeout: 10s, retry: 1'` to store request defaults. Inspect with `config show` or `config path`. Explicit flags take precedence. Pick another defaults file with `--rsh-config` or `RSH_CONFIG`.
+Read [Restish settings](CONFIG.md) with `config show`. Check `config path` before editing a shared file. Select another with `--rsh-config` or `RSH_CONFIG`. Use `get shop/items -p dev` with a configured API alias.
 
 ## Plugins
 
@@ -87,14 +87,14 @@ Run `config set 'timeout: 10s, retry: 1'` to store request defaults. Inspect wit
 
 Keep bulk snapshots private. Pull preserves edits. Reset discards them. Explicitly naming a new or missing file on push can create or delete a remote resource. See `bulk --help` first.
 
-Run `make csv-plugin`, then `bloody-restish plugin install ./build/restish-csv` and select `-o plugin:csv`. This registers the executable in place. Reinstall after rebuilding. Install and debug execute local code with your permissions and environment. Use trusted plugins only. See [plugin hooks and limits](plugins/README.md).
+Run `make csv-plugin`, then `bloody-restish plugin install ./build/restish-csv` and select `-o plugin:csv`. This registers the executable in place. Reinstall after rebuilding. Install and debug execute local code with your permissions and environment. Use trusted plugins only. See [remote installs and hooks](plugins/README.md).
 
 ## Compatibility
 
 This is an independent implementation targeting [Restish 2.3.0](https://github.com/rest-sh/restish/releases/tag/v2.3.0). See [what the comparison suite tests](bench/README.md#cli-compatibility). Full parity is still in progress.
 
-- Choose `--rsh-filter-lang jq` or `shorthand` to override detection. The [native jq subset](FILTERS.md) includes grouping, arithmetic and streams. It does not cover the full language.
+- Choose `--rsh-filter-lang jq` or `shorthand` to override detection. The [native jq subset](FILTERS.md) includes grouping, variables, reductions, functions and updates. It does not cover the full language.
 - Buffered responses default to 100 MiB. `--rsh-max-body-size` limits wire and decoded bytes for gzip, deflate and zstd. Explicit `Accept-Encoding` and range requests preserve wire bytes. Collected pages and streams are capped at 8 MiB.
-- Local settings and bulk snapshots have their own formats. Bulk runs sequentially. Imported API security schemes require [explicit credential bindings](tls/README.md).
-- Only TLS 1.3 is supported. Server verification is mandatory. Remote plugin installation, the full Restish config schema and persistent OAuth token storage are unsupported.
+- Blood request defaults and bulk snapshots have their own formats. Bulk runs sequentially. Imported API security schemes require [explicit credential bindings](tls/README.md).
+- Only TLS 1.3 is supported. Server verification is mandatory. Shared config support excludes auth handlers, trust management and themes.
 - Generate static completions with `shell completion bash`, `zsh` or `fish`. Preview `shell setup zsh --dry-run` before applying with `--yes`.

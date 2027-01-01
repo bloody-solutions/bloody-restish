@@ -2,6 +2,13 @@ namespace bloody_restish
 
 priv fn jq_call(mut ctx: JqBudget, input: std.json.Value, name: str, arg: str, depth: u64) -> Vec<std.json.Value> fails { Problem } {
     let out: Vec<std.json.Value> = []
+    if jq_custom(mut ctx, input, name, arg, depth)? is .Some(rows) { return rows }
+    if name == "error" {
+        let values = jq_eval(mut ctx, input, arg, depth)?
+        if values.is_empty() { return [] }
+        return jq_error(mut ctx, values[0])?
+    }
+    if name == "del" { return jq_assign(mut ctx, input, arg, "|=", "empty", depth)? }
     if name is "select" | "first" | "last" {
         let values = jq_eval(mut ctx, input, arg, depth)?
         if values.is_empty() { return [] }
@@ -36,6 +43,7 @@ priv fn jq_call(mut ctx: JqBudget, input: std.json.Value, name: str, arg: str, d
         if values.len() != 1 { fail Problem { message: "Expected a single value for this jq argument" } }
         args.push(values[0].clone())
     }
+    if name == "range" { return jq_range(mut ctx, args)? }
     [jq_builtin(input, name, args)?]
 }
 

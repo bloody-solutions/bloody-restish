@@ -1,0 +1,46 @@
+namespace bloody_restish
+
+priv fn jq_fold(mut ctx: JqBudget, input: std.json.Value, s: str, depth: u64) -> Vec<std.json.Value> fails { Problem } {
+    let each = jq_keyword(s, 0, "foreach")
+    let offset: u64 = if each { 7 } else { 6 }
+    let .Some(pos) = jq_as(s)? else { fail jq_syntax() }
+    let rest = s[pos+2..s.len()].trim()
+    let end = jq_variable_end(rest, 0)?
+    let name = rest[0..end]
+    let group = rest[end..rest.len()].trim()
+    if !group.starts_with("(") || jq_skip(group, 0)? != group.len() { fail jq_syntax() }
+    let parts = jq_parts(group[1..group.len()-1], ';')?
+    if parts.len() != 2 && !(each && parts.len() == 3) { fail jq_syntax() }
+    for part in parts { if part.is_empty() { fail jq_syntax() } }
+    let starts = jq_eval(mut ctx, input, parts[0], depth)?
+    let source = jq_eval(mut ctx, input, s[offset..pos], depth)?
+    let out: Vec<std.json.Value> = []
+    for initial in starts {
+        let acc = initial.clone()
+        for row in source {
+            ctx.vars.push(JqBinding { name: name.clone(), value: row.clone() })
+            let update = try jq_update(mut ctx, mut out, mut acc, parts, each, depth)
+            let _ = ctx.vars.pop() ?? fail jq_syntax()
+            if update is .Err(err) { fail err }
+        }
+        if !each { jq_emit(mut ctx, mut out, move acc)? }
+    }
+    out
+}
+
+// gojq retains the last update for each row. An empty update leaves
+// the previous accumulator in place. Foreach emits every update.
+priv fn jq_update(mut ctx: JqBudget, mut out: Vec<std.json.Value>, mut acc: std.json.Value,
+    parts: Vec<str>, each: bool, depth: u64) fails { Problem }
+{
+    let updates = jq_eval(mut ctx, acc, parts[1], depth)?
+    for value in updates {
+        acc = value.clone()
+        if !each { continue }
+        if parts.len() == 2 { jq_emit(mut ctx, mut out, value.clone())? }
+        else {
+            let extracted = jq_eval(mut ctx, value, parts[2], depth)?
+            for item in extracted { jq_emit(mut ctx, mut out, item.clone())? }
+        }
+    }
+}

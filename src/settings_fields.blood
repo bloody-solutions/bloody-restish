@@ -1,0 +1,67 @@
+namespace bloody_restish
+
+priv fn setting_secret(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name.trim())
+    if credential_header(n) { return true }
+    for word in ["auth", "key", "secret", "pass", "session", "token", "cookie", "signature", "credential", "bearer"] {
+        if n.contains(word) { return true }
+    }
+    false
+}
+
+priv fn settings_fields(profile: std.json.Value, kind: str, redact: bool = false) -> Vec<str> fails { Problem } {
+    let .Some(raw) = profile.get_view(kind) else { return [] }
+    let bad = Problem { message: "Expected a list of profile headers or query strings" }
+    let .List { items } = raw else { fail bad }
+    let out: Vec<str> = []
+    let hdr = kind == "headers"
+    let separator = if hdr { ":" } else { "=" }
+    for i in 0..items.len() {
+        let .Some(field) = items[i].as_str() else { fail bad }
+        let pair = field.split_once(separator) catch { _ => fail bad }
+        let name = pair.before.trim()
+        if name.is_empty() || field.contains("\r") || field.contains("\n") { fail bad }
+        if setting_secret(name) || name.contains("%") {
+            if !redact { fail Problem { message: "Use explicit authentication instead of credential fields in config" } }
+            out.push(if hdr { "$name: ***" } else { "$name=***" })
+        } else {
+            if hdr && !http.is_valid_request_header(name, pair.after.trim()) { fail bad }
+            out.push(move field)
+        }
+    }
+    out
+}
+
+// Only allow non-secret patches. Existing unknown sections are not run or
+// modified and writing an unrelated setting never serialises a redacted value.
+priv fn settings_patch(doc: std.json.Value, patch: std.json.Value) fails { Problem } {
+    let bad = Problem { message: "Use cache.max_size or apis.NAME with base_url and non-secret profiles" }
+    for key in settings_keys(patch)? {
+        if !(key is "cache" | "apis") { fail bad }
+    }
+    let _ = settings_limit(doc)?
+    let apis = setting(doc, "apis")
+    let changes = setting(patch, "apis")
+    for name in settings_keys(changes)? {
+        if !valid_name(name) { fail bad }
+        let fields = setting(changes, name)
+        for key in settings_keys(fields)? {
+            if !(key is "base_url" | "profiles") { fail bad }
+        }
+        let api = setting(apis, name)
+        let root = setting_string(api, "base_url")?
+        if !root.contains("://") { fail bad }
+        let _ = base_url(root)?
+        let changes_by_name = setting(fields, "profiles")
+        let profiles = setting(api, "profiles")
+        for key in settings_keys(changes_by_name)? {
+            if !valid_name(key) { fail bad }
+            let profile = setting(profiles, key)
+            let config = Options {}
+            settings_apply(mut config, profile)?
+            let base = setting_string(profile, "base_url", root)?
+            if !base.contains("://") { fail bad }
+            let _ = base_url(base)?
+        }
+    }
+}

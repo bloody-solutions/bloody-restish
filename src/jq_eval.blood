@@ -1,8 +1,14 @@
 namespace bloody_restish
 
 // Bound both work and materialised streams, including intermediate fan-out.
-@derive(Copy)
-priv struct JqBudget { calls: u64 = 0, bytes: u64 = 0 }
+priv struct JqBudget {
+    calls: u64 = 0,
+    bytes: u64 = 0,
+    slots: u64 = 0,
+    vars: Vec<JqBinding> = [],
+    defs: Vec<JqDef> = [],
+    error: Option<std.json.Value> = .None,
+}
 
 priv fn jq_emit(mut ctx: JqBudget, mut out: Vec<std.json.Value>, move value: std.json.Value) fails { Problem } {
     ctx.bytes += value.encode().len() + 16
@@ -29,11 +35,16 @@ priv fn jq_eval(mut ctx: JqBudget, input: std.json.Value, raw: str, depth: u64) 
     if depth > 48 || ctx.calls > 500_000 { fail Problem { message: "jq expression too complex" } }
     let s = raw.trim()
     if s.is_empty() { fail jq_syntax() }
+    if jq_keyword(s, 0, "def") { return jq_define(mut ctx, input, s, depth+1)? }
     let op = jq_operator(s)?
     if op.symbol.is_empty() { return jq_atom(mut ctx, input, s, depth+1)? }
     let lhs = s[0..op.pos].trim()
     let rhs = s[op.pos+op.symbol.len()..s.len()].trim()
     if lhs.is_empty() || rhs.is_empty() { fail jq_syntax() }
+    if op.priority == 3 { return jq_assign(mut ctx, input, lhs, op.symbol, rhs, depth+1)? }
+    if op.symbol == "|" && lhs.contains("as") && !jq_keyword(lhs, 0, "reduce") && !jq_keyword(lhs, 0, "foreach") {
+        if jq_as(lhs)? is .Some(pos) { return jq_bind(mut ctx, input, lhs, rhs, pos, depth+1)? }
+    }
     let left = jq_eval(mut ctx, input, lhs, depth+1)?
     let out: Vec<std.json.Value> = []
     if op.symbol == "|" {

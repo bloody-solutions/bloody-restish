@@ -1,0 +1,64 @@
+namespace bloody_restish
+
+priv fn jq_ident(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+// A path like .end and a variable like $if are ordinary names.
+priv fn jq_keyword(s: str, i: u64, word: str) -> bool {
+    if i+word.len() > s.len() || s.byte(i) != word.byte(0) { return false }
+    if i > 0 && (jq_ident(s.byte(i-1)) || (s.byte(i-1) is '.' | '$' | '@')) { return false }
+    if i+word.len() < s.len() && jq_ident(s.byte(i+word.len())) { return false }
+    if word == "if" && i+2 < s.len() && s.byte(i+2) == ':' { return false }
+    s[i..s.len()].starts_with(word)
+}
+
+priv struct JqMark { pos: u64, word: str }
+
+// Locate only outer branch delimiters. balance=1 skips the complete
+// conditional when looking for operators or commas outside it.
+priv fn jq_branch(s: str, start: u64, balance: u64 = 0) -> JqMark fails { Problem } {
+    let i = start
+    let level = balance
+    while i < s.len() {
+        let c = s.byte(i)
+        if c is '"' | '(' | '[' | '{' { i = jq_skip(s, i)?; continue }
+        if jq_keyword(s, i, "if") { level += 1; i += 2; continue }
+        if jq_keyword(s, i, "end") {
+            if level <= balance { return JqMark { pos: i, word: "end" } }
+            level -= 1
+        } else if level == 0 && (c is 't' | 'e') {
+            for word in ["then", "elif", "else"] {
+                if jq_keyword(s, i, word) { return JqMark { pos: i, word: word.clone() } }
+            }
+        }
+        i += 1
+    }
+    fail jq_syntax()
+}
+
+priv fn jq_if(mut ctx: JqBudget, input: std.json.Value, s: str, depth: u64) -> Vec<std.json.Value> fails { Problem } {
+    let offset: u64 = if jq_keyword(s, 0, "elif") { 4 } else { 2 }
+    let then_mark = jq_branch(s, offset)?
+    if then_mark.word != "then" { fail jq_syntax() }
+    let stop = jq_branch(s, then_mark.pos+4)?
+    let success = s[then_mark.pos+4..stop.pos].trim()
+    let fallback = "."
+    if stop.word == "else" {
+        let end = jq_branch(s, stop.pos+4)?
+        if end.word != "end" || end.pos+3 != s.len() { fail jq_syntax() }
+        fallback = s[stop.pos+4..end.pos].trim().clone()
+    } else if stop.word == "elif" {
+        fallback = s[stop.pos..s.len()].clone()
+    } else if stop.word != "end" || stop.pos+3 != s.len() { fail jq_syntax() }
+    if success.is_empty() || fallback.is_empty() { fail jq_syntax() }
+    let tests = jq_eval(mut ctx, input, s[offset..then_mark.pos], depth)?
+    let out: Vec<std.json.Value> = []
+    for value in tests {
+        let emitted = if jq_truthy(value) { jq_eval(mut ctx, input, success, depth)? }
+            else if stop.word == "elif" {
+                if depth >= 48 { fail jq_syntax() }
+                jq_if(mut ctx, input, fallback, depth+1)?
+            } else { jq_eval(mut ctx, input, fallback, depth)? }
+        for item in emitted { jq_emit(mut ctx, mut out, item.clone())? }
+    }
+    out
+}

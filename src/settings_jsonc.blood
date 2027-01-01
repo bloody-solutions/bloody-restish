@@ -1,0 +1,81 @@
+namespace bloody_restish
+
+// Blank comments and trailing commas outside strings. Keep byte offsets
+// unchanged so strict JSON cursors can locate values in the original file.
+priv fn settings_clean(source: str) -> str fails { Problem } {
+    let bad = Problem { message: "Invalid JSONC configuration" }
+    let bytes = std.bytes.of_str(source)
+    let i: u64 = 0
+    let previous: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if std.json.is_ws(c) { i += 1; continue }
+        if c == '/' && i+1 < bytes.len() && bytes[i+1] == '/' {
+            while i < bytes.len() && !(bytes[i] is '\n' | '\r') { bytes[i] = ' '; i += 1 }
+            continue
+        }
+        if c == '/' && i+1 < bytes.len() && bytes[i+1] == '*' {
+            bytes[i] = ' '; bytes[i+1] = ' '; i += 2
+            while i+1 < bytes.len() && !(bytes[i] == '*' && bytes[i+1] == '/') {
+                bytes[i] = ' '; i += 1
+            }
+            if i+1 >= bytes.len() { fail bad }
+            bytes[i] = ' '; bytes[i+1] = ' '; i += 2
+            continue
+        }
+        if c == '"' {
+            i += 1
+            while i < bytes.len() && bytes[i] != '"' {
+                if bytes[i] == '\\' { i += 1 }
+                i += 1
+            }
+            if i >= bytes.len() { fail bad }
+        }
+        if c == ',' && bytes[previous] is '{' | '[' { fail bad }
+        if c is '}' | ']' && bytes[previous] == ',' { bytes[previous] = ' ' }
+        previous = i
+        i += 1
+    }
+    std.text.from_utf8_slice(bytes.view_of()) catch { _ => fail bad }
+}
+
+priv fn settings_rewrite(source: str, cursor: std.json.Cursor, doc: std.json.Value, patch: std.json.Value)
+    -> str fails { Problem } {
+    if !patch.is_object() || !doc.is_object() { return patch.encode() }
+    let bad = Problem { message: "Unable to preserve configuration comments" }
+    let .Object { keys, values } = doc else { fail bad }
+    let raw = cursor.raw() catch { _ => fail bad }
+    let start = cursor.offset()
+    let pos = start+1
+    let text = "{"
+    for key in settings_keys(patch)? {
+        if doc.get_view(key).is_some() { continue }
+        if text != "{" { text.push(",") }
+        text.push("${std.json.encode(key)}:${setting(patch, key).encode()}")
+    }
+    if text != "{" && keys.len() > 0 { text.push(",") }
+    for i in 0..keys.len() {
+        let .Some(child) = patch.get_view(keys[i]) else { continue }
+        let here = cursor.field(keys[i]) catch { _ => fail bad }
+        text.push(source[pos..here.offset()])
+        text.push(settings_rewrite(source, here, values[i], child)?)
+        let old = here.raw() catch { _ => fail bad }
+        pos = here.offset() + old.len
+    }
+    text.push(source[pos..start+raw.len])
+    text
+}
+
+priv fn settings_preserve(source: str, doc: std.json.Value, patch: std.json.Value, expected: str) -> str fails { Problem } {
+    if source.is_empty() { return expected.clone() }
+    let clean = settings_clean(source)?
+    let start = std.json.skip_ws(clean, 0)
+    let bad = Problem { message: "Unable to preserve configuration comments" }
+    let cursor = std.json.Cursor.new(clean[start..clean.len()])
+    let raw = cursor.raw() catch { _ => fail bad }
+    let text = source[0..start].clone()
+    text.push(settings_rewrite(source[start..source.len()], cursor, doc, patch)?)
+    text.push(source[start+raw.len..source.len()])
+    if text.len() > 1024 * 1024 || !compare_json(settings_clean(text)?, expected, [])?.is_empty() { fail bad }
+    text
+}

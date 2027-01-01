@@ -1,0 +1,57 @@
+namespace bloody_restish
+
+priv fn oauth_public_fixture() -> Options needs { std.sys.Env.TestControl } {
+    let opts = oauth_fixture()
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+    opts.oauth_secret = ""
+    opts.oauth_authorize = "https://auth.test/authorize"
+    opts.oauth_scope = "read write"
+    opts.oauth_cache = "shop"
+    opts
+}
+
+test "OAuth cache isolates scopes, profiles and origins and logout is scoped" {
+    provide { OAuthBrowser.Disabled, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test,
+              std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("HOME", "/user")
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"access","token_type":"Bearer","expires_in":"120"}"#)
+        let opts = oauth_fixture()
+        opts.words = ["shop", "list"]
+        for path in ["https://api.test/items", "https://api.test/other", "https://other.test/items"] {
+            let client = opts.clone()
+            oauth(path, mut client)?
+            assert client.headers == ["Authorization: Bearer access"]
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+        let scoped = opts.clone()
+        scoped.oauth_scope = "read"
+        oauth("https://api.test", mut scoped)?
+        opts.profile = "work"
+        oauth("https://api.test", mut opts)?
+        let dir = oauth_directory(false)?
+        assert std.sys.Fs.list(dir)?.len() == 4
+        assert auth_command(parse(["api", "auth", "logout", "shop", "-p", "work"])?)? == 0
+        assert std.sys.Fs.list(dir)?.len() == 3
+        assert auth_command(parse(["api", "auth", "logout", "shop", "--all-profiles"])?)? == 0
+        assert std.sys.Fs.list(dir)?.is_empty()
+    }
+}
+
+test "provider parameters encode individual values and cannot shadow OAuth fields" {
+    provide { OAuthBrowser.Disabled, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test,
+              std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        let opts = oauth_fixture()
+        opts.oauth_method = "client_secret_post"
+        opts.oauth_params = ["audience=https://a.test/x?a=b&c=2"]
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"ok","token_type":"Bearer"}"#)
+        oauth("https://api.test", mut opts)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert !reqs[0].headers.contains("Authorization")
+        let form = "grant_type=client_credentials&audience=https%3A%2F%2Fa.test%2Fx%3Fa%3Db%26c%3D2"
+        assert reqs[0].body is .Text { data } && data == "$form&client_id=my+id%3A1&client_secret=s%2B%26%3D%25"
+        for key in ["code", "client_id", "refresh_token", "state", "client_secret"] {
+            opts.oauth_params = ["$key=injected"]
+            assert (try oauth_extra(opts)).is_err()
+        }
+    }
+}

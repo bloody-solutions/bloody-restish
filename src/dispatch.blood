@@ -19,7 +19,12 @@ fn execute(opts: Options) -> u8
     if !opts.profile.is_empty() && !valid_name(first) && !(first == "api" && words.len() > 1 && words[1] == "auth") {
         fail Problem { message: "Use -p with a named API operation" }
     }
-    if (first != "edit" && opts.no_editor) || (!(first is "edit" | "shell") && (opts.dry_run || opts.yes)) {
+    let installing = first == "plugin" && words.len() >= 2 && words[1] == "install"
+    if !opts.plugin_sha256.is_empty() && !installing { fail Problem { message: "Use --sha256 with plugin install" } }
+    if opts.all_profiles && !(words.len() == 4 && first == "api" && words[1] == "auth" && words[2] == "logout") {
+        fail Problem { message: "Use --all-profiles with api auth logout" }
+    }
+    if (first != "edit" && opts.no_editor) || (!(first is "edit" | "shell") && (opts.dry_run || (opts.yes && !installing))) {
         fail Problem { message: "Use --dry-run, --yes or --no-editor with edit" }
     }
     if !opts.sort_by.is_empty() && (opts.output != "table" || opts.stream) {
@@ -31,7 +36,7 @@ fn execute(opts: Options) -> u8
         if !opts.parts.is_empty() || opts.stream || external || opts.follow || opts.no_follow || opts.retry_unsafe || !opts.server.is_empty() {
             fail Problem { message: "Use request options with a URL or named operation" }
         }
-        if !opts.oauth_authorize.is_empty() || !opts.oauth_url.is_empty() || !opts.oauth_device.is_empty() || !opts.oauth_secret.is_empty() || !opts.oauth_id.is_empty() || !opts.oauth_scope.is_empty() {
+        if oauth_requested(opts) || opts.oauth_no_cache {
             fail Problem { message: "OAuth flags apply to a direct request or a named operation" }
         }
         if !opts.checks.is_empty() { fail Problem { message: "--expect is for requests only" } }

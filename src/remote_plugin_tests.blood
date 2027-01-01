@@ -1,0 +1,86 @@
+namespace bloody_restish
+
+test "plugin installs require explicit trust and direct URLs need a pin before any network call" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let incomplete = parse(["plugin", "install", "rest-sh/restish", "--yes"])?
+        let no_name = try { let _ = plugins(incomplete)?; false }
+            catch { Problem { message, .. } => message.contains("OWNER/REPO NAME"), _ => ? }
+        assert no_name
+        let source = "https://example.test/restish-demo"
+        for opts in [parse(["plugin", "install", source.clone()])?, parse(["plugin", "install", source.clone(), "--yes"])?,
+            parse(["plugin", "install", "rest-sh/restish", "csv"])?,
+            parse(["plugin", "install", "http://example.test/insecure", "--yes"])?,
+            parse(["plugin", "install", source.clone(), "--yes", "--sha256", "bad"])?] {
+            let code: Option<u8> = try plugins(opts)
+            assert code.is_none()
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_get("/restish-demo", 200, "changed")
+        let hash = std.enc.hex_str(std.crypto.sha256(b"expected"))
+        let cmd = parse(["plugin", "install", source, "--yes", "--sha256", hash])?
+        let rejected: Option<u8> = try plugins(cmd)
+        assert rejected.is_none() && http.ClientStubCtrl.request_count() == 1
+        assert !std.sys.Fs.exists(plugin_directory()?)?
+    }
+}
+
+test "release redirects omit inherited headers and refuse arbitrary off-site destinations" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let h = http.ClientHeaders.new()
+        h.set("Location", "https://release-assets.githubusercontent.com/download")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/release" }, 302, move h, []))
+        http.ClientStubCtrl.on_get("/download", 200, "download")
+        let url = "https://github.com/release"
+        assert plugin_download(url, 1024, true, 6000)?.to_str()? == "download"
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 2 && calls[1].url == "https://release-assets.githubusercontent.com/download"
+        assert !calls[1].headers.contains("Authorization") && calls[1].max_response_bytes == 1024
+        assert calls[1].headers.get("Accept-Encoding") == .Some("identity")
+        assert (try plugin_download(url, 1024, false, 6000)).is_err()
+        assert (try plugin_download("https://example.test/download", 4, false, 6000)).is_err()
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a pinned download registers under its verified manifest and uninstall removes only managed bytes" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home")
+        http.ClientStubCtrl.on_get("/restish-csv", 200, "fixture")
+        let hash = std.enc.hex_str(std.crypto.sha256(b"fixture"))
+        let asset = plugin_source(Options {}, "https://example.test/restish-csv", "csv", hash)?
+        let image = plugin_unpack(asset, plugin_download(asset.url, 1024, false, 5000)?)?
+        let digest = std.enc.hex_str(std.hash.blake3(image.data))
+        let path = plugin_bin(digest)?
+        assert plugin_stage(path, image.data, digest)?
+        assert !plugin_stage(path, image.data, digest)?
+        // Supply a local manifest fixture. No program is executed in this test.
+        let wrong: Option<()> = try plugin_register_remote(path, digest, "wrong", csv_discovery(false))
+        assert wrong.is_none() && plugin_names()?.is_empty()
+        plugin_register_remote(path, digest, image.name, csv_discovery(false))?
+        assert plugin_path("csv", "formatter")? == path
+        plugin_remove("csv")?
+        assert !std.sys.Fs.exists(path)? && plugin_names()?.is_empty()
+        std.sys.Fs.write_atomic("/trusted", "original")?
+        let m = decode_manifest(csv_discovery(false))?
+        register_plugin(m, "/trusted", fingerprint("/trusted")?)?
+        plugin_remove("csv")?
+        assert std.sys.Fs.exists("/trusted")?
+    }
+}
+
+test "explicit PATH plugin selection skips relative directories and honours local SHA-256 pins" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Env.Test.set("PATH", ".:bin:/tools")
+        std.sys.Fs.make_dir_all("/tools")?
+        std.sys.Fs.write_atomic("/tools/restish-test", "local")?
+        let selected = plugin_local_path("restish-test")?
+        assert selected == "/tools/restish-test"
+        let pin = std.enc.hex_str(std.crypto.sha256(b"local"))
+        assert fingerprint(selected, pin)? == fingerprint(selected)?
+        let missing: Option<str> = try plugin_local_path("restish-missing")
+        let wrong: Option<str> = try fingerprint(selected, std.enc.hex_str(std.crypto.sha256(b"wrong")))
+        assert missing.is_none() && wrong.is_none()
+    }
+}

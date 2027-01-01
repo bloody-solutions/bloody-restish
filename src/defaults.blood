@@ -19,7 +19,13 @@ fn configured(args: Vec<str>) -> Options
         }
         return opts
     }
-    let defaults = from_defaults(read_config(path)?)?
+    let (doc, _) = settings_load(path)?
+    if !settings_native(doc) {
+        opts.cache_max_bytes = settings_limit(doc)?
+        settings_profile(mut opts, doc)?
+        return opts
+    }
+    let defaults = from_defaults(checked_defaults(doc.encode())?)?
     defaults.profile = opts.profile.clone()
     parse(args, defaults)?
 }

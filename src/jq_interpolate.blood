@@ -1,0 +1,39 @@
+namespace bloody_restish
+
+// Decode literal segments with the JSON reader, then combine the stream
+// of each interpolation with the prefixes accumulated so far.
+priv fn jq_interpolate(mut ctx: JqBudget, input: std.json.Value, s: str, depth: u64)
+    -> Vec<std.json.Value> fails { Problem }
+{
+    if !s.ends_with("\"") || s.len() < 2 { fail jq_syntax() }
+    let prefixes: Vec<std.json.Value> = [.Str { value: "" }]
+    let i: u64 = 1
+    let from: u64 = 1
+    while i < s.len() {
+        let last = i+1 == s.len()
+        if !last && s.byte(i) != '\\' { i += 1; continue }
+        if !last && s.byte(i+1) != '(' { i += 2; continue }
+        let piece = s[from..i]
+        let suffix = jq_name("\"$piece\"")?
+        let values: Vec<std.json.Value> = [.Str { value: "" }]
+        if !last {
+            let end = jq_skip(s, i+1)?
+            values = jq_eval(mut ctx, input, s[i+2..end-1], depth)?
+            i = end
+            from = end
+        }
+        let out: Vec<std.json.Value> = []
+        for v in values {
+            let tail = v.as_str() ?? v.encode()
+            for prefix in prefixes {
+                let text = prefix.as_str() ?? ""
+                jq_append(mut text, suffix)?
+                jq_append(mut text, tail)?
+                jq_emit(mut ctx, mut out, .Str { value: move text })?
+            }
+        }
+        prefixes = move out
+        if last { return prefixes }
+    }
+    fail jq_syntax()
+}

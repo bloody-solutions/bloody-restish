@@ -1,0 +1,84 @@
+namespace bloody_restish
+
+priv fn test_asset(file: str, data: [u8]) -> PluginAsset {
+    PluginAsset { file: file.clone(), pin: std.enc.hex_str(std.crypto.sha256(data)), url: "https://example.test/a" }
+}
+
+test "tar selects exactly one named regular executable without writing any archive paths" {
+    let tarball: Vec<u8> = []
+    let w = tar.Writer.new()
+    w.write_entry(tar.Header.file("README.md", 3), b"doc", mut tarball)?
+    w.write_entry(tar.Header.file("bin/restish-csv", 3), b"csv", mut tarball)?
+    w.write_entry(tar.Header.file("bin/restish-echo", 4), b"echo", mut tarball)?
+    w.finish(mut tarball)?
+    let compressed = std.compress.gzip.compress(tarball)
+    let asset = test_asset("plugins.tar.gz", compressed)
+    assert (try plugin_unpack(asset, compressed.clone())).is_err()
+    asset.name = "csv"
+    let image = plugin_unpack(asset, move compressed)?
+    assert image.name == "csv" && image.data.to_str()? == "csv"
+}
+
+test "tar links and duplicate candidate names are rejected" {
+    let tarball: Vec<u8> = []
+    let w = tar.Writer.new()
+    w.write_entry(tar.Header.file("restish-csv", 3), b"csv", mut tarball)?
+    w.write_entry(tar.Header.symlink("restish-link", "restish-csv"), b"", mut tarball)?
+    w.finish(mut tarball)?
+    assert (try plugin_tar(std.compress.gzip.compress(tarball), "csv")).is_err()
+    let archive = zip.Archive.new()
+    archive.put("one/restish-test", b"first", .Stored)?
+    archive.put("two/restish-test", b"second", .Stored)?
+    assert (try plugin_zip(archive.to_bytes(), "test")).is_err()
+}
+
+test "zip supports nested executable names, rejects missing members and verifies the whole archive" {
+    let archive = zip.Archive.new()
+    archive.put("dir/restish-test.exe", b"data", .Deflated)?
+    let wire = archive.to_bytes()
+    let asset = test_asset("plugins.zip", wire)
+    let image = plugin_unpack(asset, wire.clone())?
+    assert image.name == "test" && image.data.to_str()? == "data"
+    assert (try plugin_zip(wire, "other")).is_err()
+    wire.push(0)
+    assert (try plugin_unpack(asset, move wire)).is_err()
+    assert (try plugin_tar(b"invalid", "")).is_err()
+    assert (try plugin_zip(b"invalid", "")).is_err()
+}
+
+test "GitHub release selection checks platform, repository and digest" {
+    let hash = std.enc.hex_str(std.crypto.sha256(b"test"))
+    let platform = PluginPlatform { os: "linux", cpu: "amd64" }
+    assert plugin_asset_matches("restish-csv-2.3.0-linux-amd64", "csv", platform)
+    assert plugin_asset_matches("restish-csv_linux_amd64.zip", "csv", platform)
+    for wrong in ["extra-linux-amd64", "linux-amd64.exe", "linux-amd64.zip.sha256", "v2.-linux-amd64"] {
+        assert !plugin_asset_matches("restish-csv-$wrong", "csv", platform)
+    }
+    let asset = "restish-csv-2.3.0-linux-amd64.tar.gz"
+    let url = "https://github.com/rest-sh/restish/releases/download/v2.3.0/$asset"
+    let entry = "{\"name\":\"$asset\",\"browser_download_url\":\"$url\",\"digest\":\"sha256:$hash\"}"
+    let json = "{\"assets\":[${entry}]}"
+    let result = plugin_release(std.bytes.of_str(json), "rest-sh/restish", "csv", "", platform)?
+    assert result.file == asset && result.url == url && result.pin == hash
+    for bad in [json.replace("github.com", "example.test"), json.replace("sha256:", "other:"),
+        json.replace("amd64", "arm64"), json.replace("restish-csv", "restish-csvx"), "{\"assets\":[$entry,$entry]}"] {
+        assert (try plugin_release(std.bytes.of_str(bad), "rest-sh/restish", "csv", "", platform)).is_err()
+    }
+    assert (try plugin_release(std.bytes.of_str(json), "rest-sh/restish", "csv", "mismatch", platform)).is_err()
+    assert plugin_repo("rest-sh/restish") && plugin_source_name("restish-csv")? == "csv"
+    for path in ["..", "../repo", "./plugin", "u/r?path", "a/b/c"] { assert !plugin_repo(path) }
+    assert plugin_digest(std.text.ascii_upper_str(hash))? == hash
+    assert (try plugin_digest(hash.replace(hash[0..1], "x"))).is_err()
+}
+
+test "only same-origin HTTPS downloads and GitHub release redirects are accepted" {
+    let url = "https://github.com/rest-sh/restish/releases/download/v2.3.0/asset"
+    let cdn = "https://release-assets.githubusercontent.com/a?signature=demo"
+    assert plugin_redirect(url, "/next", false)? == "https://github.com/next"
+    assert plugin_redirect(url, cdn, true)? == cdn
+    assert (try plugin_redirect(url, cdn, false)).is_err()
+    for bad in ["http://github.com/a", "//evil.test/a", "/a#secret", "https://user@github.com/",
+                "https://release-assets.githubusercontent.com:1234/x"] {
+        assert (try plugin_redirect(url, bad, true)).is_err()
+    }
+}

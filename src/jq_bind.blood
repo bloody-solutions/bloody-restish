@@ -1,0 +1,58 @@
+namespace bloody_restish
+
+priv struct JqBinding { name: str, value: std.json.Value }
+
+priv fn jq_variable_end(s: str, pos: u64) -> u64 fails { Problem } {
+    if pos+1 >= s.len() || s.byte(pos) != '$' || std.text.is_ascii_digit(s.byte(pos+1)) { fail jq_syntax() }
+    let i = pos+1
+    while i < s.len() && jq_ident(s.byte(i)) { i += 1 }
+    if i == pos+1 { fail jq_syntax() }
+    i
+}
+
+priv fn jq_variable(mut ctx: JqBudget, s: str, input: std.json.Value, depth: u64) -> Vec<std.json.Value> fails { Problem } {
+    let end = jq_variable_end(s, 0)?
+    let name = s[0..end]
+    let i = ctx.vars.len()
+    while i > 0 {
+        i -= 1
+        if ctx.vars[i].name != name { continue }
+        let v = ctx.vars[i].value.clone()
+        if end == s.len() { return [move v] }
+        return jq_path(mut ctx, [move v], s[end..s.len()].trim(), input, depth)?
+    }
+    fail Problem { message: "Unbound jq variable" }
+}
+
+// Locate an outer binding. The left side of a pipe may also be a reduce
+// or foreach expression, which has its own internal binding.
+priv fn jq_as(s: str) -> Option<u64> fails { Problem } {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c is '"' | '(' | '[' | '{' { i = jq_skip(s, i)?; continue }
+        if jq_keyword(s, i, "if") { i = jq_branch(s, i+2, 1)?.pos+3; continue }
+        if jq_keyword(s, i, "as") { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn jq_bind(mut ctx: JqBudget, input: std.json.Value, lhs: str, rhs: str, pos: u64, depth: u64)
+    -> Vec<std.json.Value> fails { Problem }
+{
+    let name = lhs[pos+2..lhs.len()].trim()
+    if jq_variable_end(name, 0)? != name.len() { fail jq_syntax() }
+    let source = jq_eval(mut ctx, input, lhs[0..pos], depth)?
+    let out: Vec<std.json.Value> = []
+    for item in source {
+        ctx.vars.push(JqBinding { name: name.clone(), value: item.clone() })
+        let emitted = try jq_eval(mut ctx, input, rhs, depth)
+        let _ = ctx.vars.pop() ?? fail jq_syntax()
+        match move emitted {
+            .Ok(values) => { for v in values { jq_emit(mut ctx, mut out, v.clone())? } },
+            .Err(err) => fail err,
+        }
+    }
+    out
+}

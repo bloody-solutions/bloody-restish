@@ -1,0 +1,86 @@
+namespace bloody_restish
+
+priv struct PluginPlatform { os: str, cpu: str }
+priv struct PluginAsset { url: str, file: str, pin: str, name: str = "" }
+
+priv fn plugin_digest(raw: str) -> str fails { Problem } {
+    let bad = Problem { message: "Expected a SHA-256 digest of 64 hexadecimal digits" }
+    let text = raw.strip_prefix("sha256:") ?? raw.clone()
+    if text.len() != 64 { fail bad }
+    for i in 0..text.len() { if !std.text.is_ascii_hexdigit(text.byte(i)) { fail bad } }
+    std.text.ascii_lower_str(text)
+}
+
+priv fn plugin_source_name(s: str) -> str fails { Problem } {
+    let name = s.strip_prefix("restish-") ?? s.clone()
+    if !plugin_name(name) { fail Problem { message: "Use a short plugin name like csv" } }
+    name
+}
+
+priv fn plugin_repo(repo: str) -> bool {
+    let parts = repo.split("/")
+    if parts.len() != 2 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 100 || p.starts_with(".") { return false }
+        for i in 0..p.len() {
+            if !std.text.is_ascii_alnum(p.byte(i)) && !(p.byte(i) is '-' | '_' | '.') { return false }
+        }
+    }
+    true
+}
+
+priv fn plugin_asset_matches(file: str, name: str, platform: PluginPlatform) -> bool {
+    let stem = "restish-$name"
+    if !file.starts_with(stem) || file.len() <= stem.len() || !(file.byte(stem.len()) is '-' | '_' | '.') { return false }
+    for i in 0..file.len() {
+        if !std.text.is_ascii_alnum(file.byte(i)) && !(file.byte(i) is '-' | '_' | '.') { return false }
+    }
+    let suffix = file[stem.len()+1..file.len()].clone().replace("_", "-")
+    for ext in [".tar.gz", ".tgz", ".zip", ".exe"] {
+        if (try suffix.strip_suffix(ext)) is .Ok(shorter) {
+            if ext == ".exe" && platform.os != "windows" { return false }
+            suffix = shorter.clone()
+            break
+        }
+    }
+    let platform_tag = "${platform.os}-${platform.cpu}"
+    if suffix == platform_tag { return true }
+    let .Ok(version) = try suffix.strip_suffix("-$platform_tag") else { return false }
+    let label = version.strip_prefix("v") ?? version.clone()
+    let parts = label.split(".")
+    if parts.is_empty() || parts.len() > 4 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() { if !std.text.is_ascii_digit(part.byte(i)) { return false } }
+    }
+    true
+}
+
+// Select exactly one asset. Never trust an arbitrary URL supplied in JSON.
+priv fn plugin_release(data: [u8], repo: str, name: str, expected: str, platform: PluginPlatform) -> PluginAsset fails { Problem } {
+    let bad = Problem { message: "Invalid GitHub release or plugin asset" }
+    let doc = std.json.Value.parse_bytes(data) catch { _ => fail bad }
+    let .Some(.List { items }) = doc.get_view("assets") else { fail bad }
+    let found: Option<PluginAsset> = .None
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let .Some(label) = item.get_view("name") else { continue }
+        let file = label.as_str() ?? ""
+        if !plugin_asset_matches(file, name, platform) { continue }
+        if found.is_some() { fail Problem { message: "Ambiguous release. Pin a specific HTTPS URL with --sha256" } }
+        let .Some(link) = item.get_view("browser_download_url") else { fail bad }
+        let url = url_for(link.as_str() ?? "")?
+        let prefix = "https://github.com/$repo/releases/download/"
+        if !std.text.ascii_lower_str(url).starts_with(std.text.ascii_lower_str(prefix)) || !url.ends_with("/$file") { fail bad }
+        let pin = expected.clone()
+        if item.get_view("digest") is .Some(hash) && hash.as_str() is .Some(raw) && raw.starts_with("sha256:") {
+            let actual = plugin_digest(raw)?
+            if !pin.is_empty() && pin != actual { fail Problem { message: "GitHub digest disagrees with --sha256" } }
+            pin = move actual
+        }
+        if pin.is_empty() { fail Problem { message: "This release has no SHA-256 digest. Supply --sha256" } }
+        found = .Some(PluginAsset { url, file, pin, name: name.clone() })
+    }
+    let .Some(asset) = move found else { fail Problem { message: "No restish-$name release asset for ${platform.os}/${platform.cpu}" } }
+    asset
+}

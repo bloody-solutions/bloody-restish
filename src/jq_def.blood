@@ -1,0 +1,80 @@
+namespace bloody_restish
+
+priv struct JqDef {
+    name: str,
+    body: str,
+    params: Vec<str> = [],
+    captures: Vec<JqBinding> = [],
+}
+
+priv fn jq_capture(mut ctx: JqBudget, vars: Vec<JqBinding>, copies: u64) fails { Problem } {
+    for v in vars {
+        ctx.bytes += (v.value.encode().len()+16) * copies
+        if ctx.bytes > 128*1024*1024 { fail Problem { message: "jq captures too large" } }
+    }
+}
+
+priv fn jq_define(mut ctx: JqBudget, input: std.json.Value, s: str, depth: u64) -> Vec<std.json.Value> fails { Problem } {
+    let sections = jq_parts(s, ';')?
+    if sections.len() < 2 { fail jq_syntax() }
+    let spec = jq_parts(sections[0][3..sections[0].len()], ':')?
+    if spec.len() != 2 || spec[1].is_empty() { fail jq_syntax() }
+    let head = spec[0]
+    let end = head.find("(") ?? head.len()
+    let name = jq_name(head[0..end].trim().clone())?
+    let params: Vec<str> = []
+    if end < head.len() {
+        if jq_skip(head, end)? != head.len() { fail jq_syntax() }
+        params = jq_parts(head[end+1..head.len()-1], ';')?
+        for param in params {
+            if param.starts_with("$") {
+                if jq_variable_end(param, 0)? != param.len() { fail jq_syntax() }
+            } else { let _ = jq_name(param)? }
+        }
+        if params.len() > 16 { fail jq_syntax() }
+    }
+    let tail = std.text.join(sections.slice(1, sections.len()), ";")
+    let captured = ctx.vars.clone()
+    jq_capture(mut ctx, captured, 1)?
+    ctx.defs.push(JqDef { name, params, body: spec[1].clone(), captures: move captured })
+    let result = try jq_eval(mut ctx, input, tail, depth)
+    let _ = ctx.defs.pop() ?? fail jq_syntax()
+    match move result { .Ok(rows) => rows, .Err(err) => fail err }
+}
+
+priv fn jq_custom(mut ctx: JqBudget, input: std.json.Value, name: str, raw: str, depth: u64)
+    -> Option<Vec<std.json.Value>> fails { Problem }
+{
+    if ctx.defs.is_empty() { return .None }
+    let args: Vec<str> = if raw.is_empty() { [] } else { jq_parts(raw, ';')? }
+    let i = ctx.defs.len()
+    while i > 0 {
+        i -= 1
+        if ctx.defs[i].name != name || ctx.defs[i].params.len() != args.len() { continue }
+        let defn = ctx.defs[i].clone()
+        let vars = ctx.vars.clone()
+        jq_capture(mut ctx, vars, 1+2*args.len())?
+        jq_capture(mut ctx, defn.captures, 2)?
+        let extra: Vec<JqDef> = []
+        let bindings: Vec<JqBinding> = []
+        for j in 0..args.len() {
+            let param = defn.params[j]
+            if param.starts_with("$") {
+                let values = jq_eval(mut ctx, input, args[j], depth)?
+                if values.is_empty() { return .Some([]) }
+                if values.len() > 1 { fail Problem { message: "Expected a single value for a jq parameter" } }
+                bindings.push(JqBinding { name: param.clone(), value: values[0].clone() })
+            } else {
+                extra.push(JqDef { name: param.clone(), body: args[j].clone(), captures: vars.clone() })
+            }
+        }
+        ctx.vars = defn.captures.clone()
+        for binding in bindings { ctx.vars.push(binding.clone()) }
+        for f in extra { ctx.defs.push(f.clone()) }
+        let result = try jq_eval(mut ctx, input, defn.body, depth)
+        for _ in 0..extra.len() { let _ = ctx.defs.pop() ?? fail jq_syntax() }
+        ctx.vars = move vars
+        match move result { .Ok(rows) => return .Some(move rows), .Err(err) => fail err }
+    }
+    .None
+}

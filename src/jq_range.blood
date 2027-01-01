@@ -1,0 +1,21 @@
+namespace bloody_restish
+
+priv fn jq_range(mut ctx: JqBudget, args: Vec<std.json.Value>) -> Vec<std.json.Value> fails { Problem } {
+    if args.is_empty() || args.len() > 3 { fail jq_syntax() }
+    for value in args { if !value.is_number() { fail Problem { message: "Expected numeric range bounds" } } }
+    let pos = if args.len() == 1 { std.json.Value.from_i64(0) } else { args[0].clone() }
+    let end = if args.len() == 1 { args[0] } else { args[1] }
+    let step = if args.len() == 3 { args[2].clone() } else { std.json.Value.from_i64(1) }
+    let sign = jq_order(step, std.json.Value.from_i64(0))
+    if sign is .Equal { return [] }
+    let out: Vec<std.json.Value> = []
+    loop {
+        let cmp = jq_order(pos, end)
+        if !((sign is .Less && cmp is .Greater) || (sign is .Greater && cmp is .Less)) { break }
+        jq_emit(mut ctx, mut out, pos.clone())?
+        let next = jq_binary(pos, "+", step)?
+        if jq_order(next, pos) is .Equal { fail Problem { message: "Range step too small" } }
+        pos = move next
+    }
+    out
+}

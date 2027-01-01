@@ -30,11 +30,11 @@ priv fn split_plugin_args(args: Vec<str>, start: u64) -> Options
         i += 1
         if arg == "--" { flags = false }
         let key = arg[0..(arg.find("=") ?? arg.len())]
-        if flags && key.starts_with("--rsh-") {
+        if flags && (key.starts_with("--rsh-") || (key is "--no-oauth-cache" | "--all-profiles")) {
             host.push(arg.clone())
             if arg.contains("=") || key is "--rsh-silent" | "--rsh-verbose" | "--rsh-ignore-status-code" |
                 "--rsh-no-cache" | "--rsh-no-paginate" | "--rsh-collect" | "--rsh-retry-unsafe" |
-                "--rsh-status" | "--rsh-headers" | "--rsh-no-browser" { continue }
+                "--rsh-status" | "--rsh-headers" | "--rsh-no-browser" | "--no-oauth-cache" | "--all-profiles" { continue }
             if i == args.len() { fail Problem { message: "Missing value for $key" } }
             host.push(args[i].clone())
             i += 1
@@ -53,7 +53,7 @@ fn plugin_options(args: Vec<str>) -> Options
         i += 1
         if a.contains("=") || a is "-S" | "-v" | "-i" | "--include" | "--rsh-verbose" | "--rsh-silent" |
             "--cache" | "--rsh-no-cache" | "--rsh-headers" | "--rsh-status" | "--rsh-no-paginate" |
-            "--rsh-ignore-status-code" | "--rsh-retry-unsafe" | "--rsh-collect" | "--rsh-no-browser" { continue }
+            "--rsh-ignore-status-code" | "--rsh-retry-unsafe" | "--rsh-collect" | "--rsh-no-browser" | "--no-oauth-cache" | "--all-profiles" { continue }
         if !(a is "-o" | "-p" | "-t" | "-f" | "--output" | "--timeout" | "--filter") && !a.starts_with("--rsh-") {
             return configured(args)?
         }

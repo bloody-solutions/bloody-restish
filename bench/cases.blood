@@ -83,5 +83,6 @@ fn cases() -> Vec<Case> {
     ]
     for c in extra_cases() { checks.push(c.clone()) }
     for c in content_cases() { checks.push(c.clone()) }
+    for c in language_cases() { checks.push(c.clone()) }
     checks
 }

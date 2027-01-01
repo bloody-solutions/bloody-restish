@@ -48,10 +48,18 @@ default. Use `--rsh-collect` for operations on the combined array.
 The evaluator handles field access, iteration, optional paths, slices,
 arrays, objects, pipes, comma, `//`, comparisons, arithmetic, boolean
 operators, mapping, grouping, sorting, reductions such as `add`, type
-selectors, conversions and common text functions. It does not implement
-variables, function definitions, `reduce`, assignments, modules or the full
-jq grammar. Decimal arithmetic uses double precision. Expressions are
+selectors, conversions and common text functions. It also supports `as`,
+`if`, `reduce`, `foreach`, `def`, `try` and `catch`, string interpolation,
+simple assignments, `del` and `range`.
+
+```sh
+bloody-restish get https://example.org/items --rsh-filter-lang jq -f 'reduce .body.items[] as $x (0; . + $x.price)'
+bloody-restish get https://example.org/items --rsh-filter-lang jq -f 'def total(f): map(f) | add; .body.items | total(.price)'
+```
+
+Modules, destructuring, multi-valued function arguments and complex update
+paths remain incomplete. Decimal arithmetic uses double precision. Expressions are
 limited to 4,096 bytes with additional limits on nesting, work and results.
 
-See the [comparison cases](bench/cases.blood) and
-[additional expressions](bench/extra.blood) for tested examples.
+See the [comparison cases](bench/cases.blood),
+[additional expressions](bench/extra.blood) and [language examples](bench/language.blood) for tested examples.

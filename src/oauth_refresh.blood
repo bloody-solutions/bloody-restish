@@ -1,0 +1,58 @@
+namespace bloody_restish
+
+// A rejected refresh grant needs new user consent. Keep a working refresh
+// token on transient failures and when the provider omits a replacement.
+priv fn oauth_refresh(opts: Options, client: OAuthClient, path: str, refresh: str)
+    -> Option<str> needs { http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs }
+    fails { Problem, std.sys.IoError } {
+    let form = "grant_type=refresh_token&client_id=${client.id}&refresh_token="
+    std.url.encode_form(mut form, refresh)
+    let req = oauth_post(client.endpoint, move form, opts.timeout_ms)?
+    let resp = send(req, false) catch { _ => fail Problem { message: "OAuth token refresh failed" } }
+    if resp.status is 400 | 401 {
+        if (try resp.json<DeviceError>()) is .Ok(error) && error.error == "invalid_grant" {
+            if oauth_read(path)? is .Some(current) {
+                if current.refresh != refresh { fail Problem { message: "OAuth session changed. Retry the request" } }
+                std.sys.Fs.remove(path)?
+            }
+            return .None
+        }
+    }
+    let fresh = oauth_token(resp, path, refresh)?
+    oauth_write(path, fresh)?
+    .Some(fresh.access.clone())
+}
+
+// Only the generated bearer header can be replaced. Do not replay a hook,
+// a live stream or an unsafe method without the explicit replay option.
+priv fn oauth_fetch(mut req: http.ClientRequest, mut opts: Options) -> http.ClientResponse
+    needs { OAuthBrowser, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { Problem, std.sys.IoError } {
+    let first = fetch_redirects(mut req, opts)?
+    if first.status != 401 || !oauth_requested(opts) { return first }
+    reject_access(req, opts)?
+    if !opts.auth_plugin.is_empty() || !opts.middleware.is_empty() { return first }
+    if !opts.retry_unsafe && (!(req.method is .Get | .Head) || !req.body.is_empty()) { return first }
+    let count = opts.headers.len()
+    if count == 0 || !opts.headers[count-1].starts_with("Authorization: Bearer ") { return first }
+    let _ = opts.headers.pop() ?? ""
+    oauth(req.url, mut opts, true)?
+    let value = opts.headers[count-1].strip_prefix("Authorization: ") ?? ""
+    req.headers.set("Authorization", value) catch { _ => fail Problem { message: "Invalid OAuth authorisation" } }
+    let second = fetch_redirects(mut req, opts)?
+    if second.status == 401 { reject_access(req, opts)? }
+    second
+}
+
+// Expire a rejected token even if the request cannot be retried. Preserve
+// a rotating refresh token and do not expire another process's newer grant.
+priv fn reject_access(req: http.ClientRequest, opts: Options)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = opts.oauth_record
+    if oauth_read(path)? is .Some(saved) {
+        let bearer = req.headers.get("Authorization") ?? ""
+        if bearer != "Bearer ${saved.access}" { return }
+        if saved.refresh.is_empty() { std.sys.Fs.remove(path)? }
+        else { oauth_write(path, OAuthState { expiry: 1, ..saved })? }
+    }
+}

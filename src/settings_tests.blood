@@ -1,0 +1,95 @@
+namespace bloody_restish
+
+test "Restish config path, redacted JSON, human summary and nested cache patches" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/user")
+        assert config_command(parse(["config", "path"])?)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "/user/.config/restish/restish.json\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert config_command(parse(["config", "show", "-o", "json"])?)? == 0
+        assert std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?.encode() == r#"{"cache":{}}"#
+        assert config_command(parse(["config", "set", "cache.max_size: 500MB"])?)? == 0
+        assert configured(["get", "example.test"])?.cache_max_bytes == 500_000_000
+        assert config_command(parse(["config", "set", "cache.max_size: 32MiB"])?)? == 0
+        assert configured(["example.test"])?.cache_max_bytes == 33_554_432
+        std.sys.Stdio.Capture.clear_stdout()
+        assert config_command(parse(["config", "show"])?)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Cache max size: 32MiB")
+        for patch in ["cache.max_size: 0", "cache.path: bad", "cache.max_size: 18446744073709551615GB",
+                      "apis.shop.profiles.dev.headers: [\"Authorization: Bearer nope\"]", "retry: 1"] {
+            let invalid: Option<u8> = try config_command(parse(["config", "set", patch.clone()])?)
+            assert invalid.is_none()
+        }
+        assert configured(["example.test"])?.cache_max_bytes == 33_554_432
+    }
+}
+
+test "Restish API aliases, raw URLs, profile selection and request overrides" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        let path = "/cfg/restish/restish.json"
+        let base = "https://example.test/v1"
+        assert config_command(parse(["config", "set", "apis.shop.base_url: $base"])?)? == 0
+        let headers = r#"apis.shop.profiles.default.headers: ["X-Name: default"]"#
+        assert config_command(parse(["config", "set", headers, "apis.shop.profiles.default.query: [q=foo]"])?)? == 0
+        let dev = "apis.shop.profiles.dev.base_url: https://dev.test/v2"
+        assert config_command(parse(["config", "set", dev])?)? == 0
+        assert config_path(Options {})? == path
+        let opts = configured(["get", "shop/items", "-H", "x-name: over", "-q", "q=2"])?
+        assert opts.words == ["get", "$base/items"] && opts.headers == ["x-name: over"]
+        assert opts.query == ["q=foo", "q=2"]
+        assert configured(["get", "shop"])?.words[1] == base
+        let nested = configured(["get", "shop/items?from=https://other.test"])?
+        assert nested.words[1] == "$base/items?from=https://other.test"
+        assert configured(["$base/items"])?.headers == ["X-Name: default"]
+        assert configured(["${base}other/items"])?.headers.is_empty()
+        let escape: Option<Options> = try configured(["get", "shop/../path"])
+        assert escape.is_none()
+        let redirect: Option<Options> = try configured(["get", "shop/items", "--rsh-server", "https://other.test"])
+        assert redirect.is_none()
+        std.sys.Env.Test.set("RSH_PROFILE", "dev")
+        let foreign: Option<Options> = try configured(["$base/items"])
+        assert foreign.is_none()
+        assert configured(["shop/items"])?.words[0] == "https://dev.test/v2/items"
+        assert configured(["shop/items", "-p", "default"])?.words[0] == "$base/items"
+        let missing = try { let _ = configured(["shop/items", "-p", "other"])?; false }
+            catch { Problem { exit_code, .. } => exit_code == 1, _ => ? }
+        assert missing
+    }
+}
+
+test "config show omits credentials and targeted writes retain unrelated fields" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("RSH_CONFIG", "/restish.json")
+        let doc = "{\"auth_profiles\":{\"shared\":{\"type\":\"bearer\",\"params\":{\"token\":\"sentinel\"}}},"
+        doc.push(r#""apis":{"demo":{"base_url":"https://demo.test","profiles":{"default":{"headers":["Authorization: sentinel"],"#)
+        doc.push(r#""query":["api_key=sentinel"]}}}},"plugins":{"redact":{"config":{"password":"sentinel"}}}}"#)
+        std.sys.Fs.write("/restish.json", std.bytes.of_str(doc))?
+        assert config_command(parse(["config", "show", "-o", "json"])?)? == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert !text.contains("sentinel") && text.contains("Authorization: ***") && text.contains("api_key=***")
+        let secret: Option<Options> = try configured(["get", "demo/"])
+        assert secret.is_none()
+        assert config_command(parse(["config", "set", "cache.max_size: 1MB"])?)? == 0
+        assert std.sys.Fs.read_text("/restish.json")?.contains("sentinel")
+        assert (try settings_json(r#"{"cache":{},"cache":{}}"#)).is_err()
+        let protected = r#"{"apis":{"test":{"base_url":"https://demo.test","profiles":{"default":{"auth":{"type":"bearer"}}}}}}"#
+        std.sys.Fs.write("/restish.json", std.bytes.of_str(protected))?
+        let implicit: Option<Options> = try configured(["get", "test/items"])
+        assert implicit.is_none()
+    }
+}
+
+test "a zero or tiny configured cache quota prevents storage of even a public response" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home")
+        cache_route("public, max-age=600", "")?
+        let req = http.ClientRequest.get("https://example.test/items")
+        for size in ["0B", "1B"] {
+            assert config_command(parse(["config", "set", "cache.max_size: $size"])?)? == 0
+            let opts = configured(["get", "example.test", "--cache"])?
+            let _ = cached_send(req, opts)?
+            assert !std.sys.Fs.exists(cache_directory()?)?
+        }
+    }
+}

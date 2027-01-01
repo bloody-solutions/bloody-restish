@@ -46,7 +46,11 @@ fn run_request(opts: Options, external: bool) -> u8
     }
     if !opts.server.is_empty() {
         if !opts.profile.is_empty() { fail Problem { message: "Use either a named profile or --rsh-server" } }
-        target = override_server(target, opts.server)?
+        let replacement = override_server(target, opts.server)?
+        if oauth_requested(settings) && replacement != url_for(target)? {
+            fail Problem { message: "Cannot send OAuth credentials to a different server" }
+        }
+        target = move replacement
     }
     let input = method.is_none() || method is .Some(.Post) | .Some(.Put) | .Some(.Patch)
     let body = encode_body(body_for(opts, fields, input)?, opts.content)?
@@ -64,9 +68,11 @@ fn run_request(opts: Options, external: bool) -> u8
     if settings.stream {
         return provide { http.Client.Decompress(req.max_response_bytes) } { stream_request(req, settings)? }
     }
-    let result = fetch_redirects(mut req, settings)?
+    let result = oauth_fetch(mut req, mut settings)?
     if render_records(result, settings)? { return 0 }
+    let paginating = result.is_ok()
     let resp = pages(req, settings, move result)?
+    if paginating && resp.status == 401 { reject_access(req, settings)? }
     if plugin_after(req, mut resp, settings)? { return 0 }
     let matched = verify_response(resp, opts.checks)?
     if !opts.silent {

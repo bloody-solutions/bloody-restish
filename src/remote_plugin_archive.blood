@@ -1,0 +1,82 @@
+namespace bloody_restish
+
+// Never turn archive paths into filesystem paths. Extract just one executable
+// into memory, ignoring documentation and rejecting links and ambiguity.
+priv struct PluginImage { name: str, data: Vec<u8> }
+priv fn plugin_archive_error() -> Problem { Problem { message: "Invalid, oversized or ambiguous plugin archive" } }
+
+priv fn plugin_member(path: str, expected: str) -> str {
+    if path.is_empty() || path.ends_with("/") { return "" }
+    let parts = path.split("/")
+    let leaf = parts[parts.len()-1]
+    if !leaf.starts_with("restish-") { return "" }
+    let stem = leaf.strip_suffix(".exe") ?? leaf.clone()
+    let name = stem.strip_prefix("restish-") ?? ""
+    if !plugin_name(name) || (!expected.is_empty() && name != expected) { return "" }
+    name
+}
+
+priv fn plugin_tar(raw: [u8], expected: str) -> PluginImage fails { Problem } {
+    let bad = plugin_archive_error()
+    let plain = std.compress.gzip.decompress(raw, 128 * 1024 * 1024) catch { _ => fail bad }
+    let r = tar.Reader.with_options(tar.Options { members: .Extract, max_entry_bytes: 64 * 1024 * 1024, max_tracked_paths: 4096 })
+    r.push(plain)
+    r.finish()
+    let name = ""
+    let take = false
+    let out = std.bytes.Bytes.new()
+    loop {
+        let step = r.next() catch { _ => fail bad }
+        match step {
+            .Entry(h) => {
+                if !(h.kind is .Regular | .Directory) { fail bad }
+                let candidate = plugin_member(h.path, expected)
+                take = h.kind is .Regular && !candidate.is_empty()
+                if take {
+                    if !name.is_empty() { fail bad }
+                    name = move candidate
+                }
+            },
+            .Data { at, len } => {
+                if take { out.push_bytes(r.buffer()[at..at+len]) }
+            },
+            .EntryEnd => take = false,
+            .End => break,
+            .NeedMore => fail bad,
+        }
+    }
+    r.expect_end() catch { _ => fail bad }
+    if name.is_empty() || out.is_empty() { fail bad }
+    PluginImage { name, data: out.into_vec() }
+}
+
+priv fn plugin_zip(raw: [u8], expected: str) -> PluginImage fails { Problem } {
+    let bad = plugin_archive_error()
+    let opts = zip.Options { max_entries: 4096, max_archive_bytes: 64 * 1024 * 1024 }
+    let archive = zip.Archive.from_bytes_with(raw, opts) catch { _ => fail bad }
+    let name = ""
+    let index: u64 = 0
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let candidate = plugin_member(entries[i].path, expected)
+        if candidate.is_empty() { continue }
+        if !name.is_empty() { fail bad }
+        name = move candidate
+        index = i
+    }
+    if name.is_empty() { fail bad }
+    let data = archive.bytes_at(index, opts) catch { _ => fail bad }
+    if data.is_empty() { fail bad }
+    PluginImage { name, data }
+}
+
+priv fn plugin_unpack(asset: PluginAsset, move data: Vec<u8>) -> PluginImage fails { Problem } {
+    if asset.pin != std.enc.hex_str(std.crypto.sha256(data)) {
+        fail Problem { message: "Plugin download SHA-256 mismatch" }
+    }
+    let file = std.text.ascii_lower_str(asset.file)
+    if file.ends_with(".zip") { return plugin_zip(data, asset.name)? }
+    if file.ends_with(".tgz") || file.ends_with(".tar.gz") { return plugin_tar(data, asset.name)? }
+    if data.is_empty() { fail plugin_archive_error() }
+    PluginImage { name: asset.name.clone(), data }
+}

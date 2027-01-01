@@ -1,0 +1,72 @@
+namespace bloody_restish
+
+priv fn oauth_requested(opts: Options) -> bool {
+    !opts.oauth_url.is_empty() || !opts.oauth_id.is_empty() || !opts.oauth_secret.is_empty() ||
+    !opts.oauth_authorize.is_empty() || !opts.oauth_device.is_empty() || !opts.oauth_scope.is_empty() ||
+    !opts.oauth_method.is_empty() || !opts.oauth_cache.is_empty() || !opts.oauth_params.is_empty()
+}
+
+priv fn oauth_extra(opts: Options) -> str fails { Problem } {
+    let extra = ""
+    let seen: Set<str> = Set.new()
+    for arg in opts.oauth_params {
+        let bad = Problem { message: "Use --oauth-param name=value for a distinct, non-reserved provider parameter" }
+        let .Ok(pair) = try arg.split_once("=") else { fail bad }
+        let key = pair.before
+        if key.is_empty() || pair.after.is_empty() || !seen.insert(key.clone()) { fail bad }
+        for i in 0..key.len() {
+            if !(std.text.is_ascii_alnum(key.byte(i)) || key.byte(i) is '-' | '_' | '.') { fail bad }
+        }
+        if std.text.ascii_lower_str(key) is "grant_type" | "access_token" | "refresh_token" | "code" | "device_code" |
+            "code_verifier" | "code_challenge" | "code_challenge_method" | "scope" | "client_id" | "client_secret" |
+            "state" | "redirect_uri" | "response_type" | "client_assertion" | "client_assertion_type" { fail bad }
+        extra.push("&$key=")
+        std.url.encode_form(mut extra, pair.after)
+    }
+    extra
+}
+
+priv struct OAuthClient { endpoint: str, id: str, secret: str }
+
+priv fn oauth_grant(opts: Options, client: OAuthClient, extra: str) -> http.ClientResponse
+    needs { OAuthBrowser, http.Client, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    let endpoint = client.endpoint
+    let id = client.id
+    let secret = client.secret
+    let pkce = !opts.oauth_authorize.is_empty()
+    let device = !opts.oauth_device.is_empty()
+    let form = if pkce || device { "client_id=$id" } else { "grant_type=client_credentials" }
+    if !opts.oauth_scope.is_empty() {
+        form.push("&scope=")
+        std.url.encode_form(mut form, opts.oauth_scope)
+    }
+    form.push(extra)
+    if pkce { return pkce_grant(opts, endpoint, id, move form)? }
+    if device { return device_grant(opts, endpoint, id, move form)? }
+    let basic = ""
+    if opts.oauth_method == "client_secret_post" { form.push("&client_id=$id&client_secret=$secret") }
+    else { basic = std.enc.base64_str("$id:$secret", .Standard) }
+    let req = oauth_post(endpoint, move form, opts.timeout_ms, basic)?
+    send(req, false) catch { _ => fail Problem { message: "OAuth token request failed" } }
+}
+
+priv fn oauth_token(resp: http.ClientResponse, path: str, previous: str)
+    -> OAuthState needs { std.sys.Clock } fails { Problem } {
+    if resp.status != 200 { fail Problem { message: "OAuth token request returned HTTP ${resp.status}" } }
+    let invalid = Problem { message: "Invalid OAuth bearer token response" }
+    let token = resp.json<OAuthToken>() catch { _ => fail invalid }
+    if !std.text.eq_ignore_ascii_case(token.token_type, "Bearer") || !bearer_token(token.access_token) { fail invalid }
+    let value = std.json.Value.parse_bytes(resp.bytes()) catch { _ => fail invalid }
+    let expiry: i64 = 0
+    if value.get_view("expires_in") is .Some(v) && !v.is_null() {
+        let seconds = std.num.parse_u64(v.as_str() ?? v.encode()) catch { _ => fail invalid }
+        if seconds == 0 || seconds > 9_000_000_000 { fail invalid }
+        expiry = std.time.wall_ns()/1_000_000_000 + seconds.to_i64()
+    }
+    let refresh = previous.clone()
+    if value.get_view("refresh_token") is .Some(v) && !v.is_null() {
+        let .Some(s) = v.as_str() else { fail invalid }
+        if !s.is_empty() { refresh = move s }
+    }
+    OAuthState { access: token.access_token.clone(), refresh, expiry, context: path.clone() }
+}

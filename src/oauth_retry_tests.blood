@@ -1,0 +1,86 @@
+namespace bloody_restish
+
+test "a rejected GET gets only one new grant and neither rejection remains cached" {
+    provide { OAuthBrowser.Disabled, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test,
+              std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("HOME", "/user")
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"denied","token_type":"Bearer"}"#)
+        http.ClientStubCtrl.on_get("/items", 401, "no")
+        let opts = oauth_fixture()
+        opts.oauth_cache = "shop"
+        let url = "https://api.test/items"
+        oauth(url, mut opts)?
+        let req = request(.Get, url, opts, .Empty)?
+        let resp = oauth_fetch(mut req, mut opts)?
+        assert resp.status == 401
+        assert http.ClientStubCtrl.request_count() == 4
+        assert !std.sys.Fs.exists(opts.oauth_record)?
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "OAuth expires a denied POST without replaying it" {
+    provide { OAuthBrowser.Disabled, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test,
+              std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("HOME", "/user")
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"a","token_type":"Bearer"}"#)
+        http.ClientStubCtrl.on_post("/pay", 401, "no")
+        let opts = oauth_fixture()
+        opts.oauth_cache = "shop"
+        let url = "https://api.test/pay"
+        oauth(url, mut opts)?
+        let req = request(.Post, url, opts, .Text { data: "payment" })?
+        assert oauth_fetch(mut req, mut opts)?.status == 401
+        assert http.ClientStubCtrl.request_count() == 2
+        assert !std.sys.Fs.exists(opts.oauth_record)?
+    }
+}
+
+test "OAuth keeps refresh credentials on a temporary failure and removes a rejected grant" {
+    provide { OAuthBrowser.Disabled, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test,
+              std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        let opts = oauth_public_fixture()
+        let path = oauth_path(opts, opts.oauth_url, "https://api.test", "my+id%3A1")?
+        oauth_write(path, OAuthState { access: "old", expiry: 1, refresh: "r", context: path.clone() })?
+        http.ClientStubCtrl.on_post("/token", 503, "failed")
+        assert (try oauth("https://api.test", mut opts)).is_err()
+        assert std.sys.Fs.exists(path)?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/token", 400, r#"{"error":"invalid_grant"}"#)
+        assert (try oauth("https://api.test", mut opts)).is_err()
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "OAuth refuses an explicitly expired token and a changed API origin" {
+    provide { OAuthBrowser.Disabled, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test,
+              std.sys.Process.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        let opts = oauth_fixture()
+        opts.words = ["get", "https://api.test"]
+        opts.server = "https://other.test"
+        let rejected: Option<u8> = try run_request(opts, false)
+        assert rejected.is_none() && http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"old","token_type":"Bearer","expires_in":0}"#)
+        assert (try oauth("https://api.test", mut opts)).is_err()
+        assert opts.headers.is_empty()
+    }
+}
+
+test "a rejected live stream expires its token without retry" {
+    provide { OAuthBrowser.Disabled, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test,
+              std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("HOME", "/user")
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"denied","token_type":"Bearer"}"#)
+        http.ClientStubCtrl.on_get("/events", 401, "no")
+        let opts = oauth_fixture()
+        opts.oauth_cache = "shop"
+        opts.stream = true
+        let url = "https://api.test/events"
+        oauth(url, mut opts)?
+        let req = request(.Get, url, opts, .Empty)?
+        assert stream_request(req, opts)? == 4
+        assert http.ClientStubCtrl.request_count() == 2 && !std.sys.Fs.exists(opts.oauth_record)?
+    }
+}
