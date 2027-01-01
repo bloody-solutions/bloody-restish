@@ -1,0 +1,86 @@
+namespace signer
+
+// Restish uses 5, 6, 7 for SHA-256, SHA-384, SHA-512. PKCS#11 accepts the
+// digest directly for CKM_ECDSA and CKM_RSA_PKCS_PSS. CKM_RSA_PKCS needs
+// the DigestInfo prefix defined by RFC 8017 section 9.2.
+struct Scheme { mechanism: u64, hash: u64, mgf: u64, prefix: str }
+
+fn algorithm(key_type: u64, hash: i64, size: u64, padding: str, salt: i64) -> Scheme fails { Problem } {
+    let bad = Problem { message: "Unsupported digest, key type or padding" }
+    let mechanism: u64 = if key_type == 3 && padding.is_empty() { 0x1041 }
+        else if key_type == 0 && (padding == "" || padding == "pkcs1v15") { 1 }
+        else if key_type == 0 && padding == "pss" && (salt == -1 || salt == size.to_i64()) { 13 }
+        else { fail bad }
+    if hash == 5 && size == 32 {
+        return Scheme { mechanism, hash: 0x250, mgf: 2, prefix: "3031300d060960864801650304020105000420" }
+    }
+    if hash == 6 && size == 48 {
+        return Scheme { mechanism, hash: 0x260, mgf: 3, prefix: "3041300d060960864801650304020205000430" }
+    }
+    if hash == 7 && size == 64 {
+        return Scheme { mechanism, hash: 0x270, mgf: 4, prefix: "3051300d060960864801650304020305000440" }
+    }
+    fail bad
+}
+
+// The device returns equal-width unsigned r and s. TLS expects a DER
+// sequence of two positive INTEGERs with minimal sign padding.
+priv fn integer(mut out: std.bytes.Bytes, raw: [u8]) fails { Problem } {
+    let i: u64 = 0
+    while i < raw.len() && raw[i] == 0 { i += 1 }
+    if i == raw.len() { fail Problem { message: "Invalid ECDSA value" } }
+    let high = raw[i] >= 128
+    out.push_byte(2)
+    out.push_byte((raw.len() - i).to_u8() + (if high { 1 } else { 0 }))
+    if high { out.push_byte(0) }
+    out.push_bytes(raw[i..raw.len()])
+}
+
+fn der_signature(raw: [u8]) -> Vec<u8> fails { Problem } {
+    if !(raw.len() is 64 | 96 | 132) { fail Problem { message: "Unexpected ECDSA signature size" } }
+    let n = raw.len() / 2
+    let encoded = std.bytes.Bytes.new()
+    integer(mut encoded, raw[0..n])?
+    integer(mut encoded, raw[n..raw.len()])?
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x30)
+    if encoded.len() >= 128 { out.push_byte(0x81) }
+    out.push_byte(encoded.len().to_u8())
+    out.push_bytes(encoded.view_of())
+    out.into_vec()
+}
+
+fn signature(s: Session, key: u64, kind: u64, msg: cbor.Value) -> Vec<u8>
+    needs { Token, std.Unsafe } fails { Problem } {
+    let bad = Problem { message: "Token signing failed" }
+    let .Some(.Bytes { v: digest }) = msg.get_text("digest") else { fail bad }
+    let hash = (msg.get_text("hash") ?? .Null).as_i64() ?? 0
+    if msg.get_text("padding") is .Some(pad) && !(pad is .Text { .. }) { fail bad }
+    let salt = if msg.get_text("salt_length") is .Some(value) {
+        let .Some(n) = value.as_i64() else { fail bad }
+        n
+    } else { -1 }
+    let scheme = algorithm(kind, hash, digest.len(), field(msg, "padding"), salt)?
+    let input = std.bytes.Bytes.new()
+    let params = if scheme.mechanism == 13 { allocate(24)? } else { 0u64 }
+    defer Token.free(params)
+    let mech = Mechanism { kind: scheme.mechanism }
+    if scheme.mechanism == 13 {
+        let p = std.ffi.MutPtr.from_raw<u64>(params)
+        p.write_at(0, scheme.hash)
+        p.write_at(1, scheme.mgf)
+        p.write_at(2, digest.len())
+        mech.params = params
+        mech.len = 24
+    } else if scheme.mechanism == 1 {
+        input.push_bytes(std.enc.hex_decode_vec(scheme.prefix) catch { _ => fail bad })
+    }
+    input.push_bytes(digest)
+    if Token.sign_init(s.api.sign_init, s.id, mech, key) != 0 { fail bad }
+    let out: Vec<u8> = Vec.filled(2048, 0)
+    let n: u64 = 2048
+    if Token.sign(s.api.sign, s.id, input.view_of(), mut out.items.slice_mut(0, 2048), mut n) != 0 ||
+        n == 0 || n > out.len() { fail bad }
+    if kind == 3 { return der_signature(out.slice(0, n))? }
+    out.slice(0, n)
+}

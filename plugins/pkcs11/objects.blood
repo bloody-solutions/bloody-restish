@@ -1,0 +1,75 @@
+namespace signer
+
+// CK_ATTRIBUTE and CK_MECHANISM require native addresses for their values.
+// Keep those allocations bounded, scoped to one call and away from PINs.
+fn allocate(n: u64) -> u64 needs { Token } fails { Problem } {
+    let addr = Token.alloc(n)
+    if addr == 0 { fail Problem { message: "Cannot allocate PKCS#11 buffer" } }
+    addr
+}
+
+fn attribute(s: Session, handle: u64, kind: u64, max: u64) -> Vec<u8> needs { Token } fails { Problem } {
+    let bad = Problem { message: "Cannot read PKCS#11 public attribute" }
+    let data = allocate(max)?
+    defer Token.free(data)
+    let attr = Attribute { kind, value: data, len: max }
+    if Token.get(s.api.get, s.id, handle, mut attr, 1) != 0 || attr.len > max { fail bad }
+    if attr.len == 0 { return [] }
+    let out: Vec<u8> = Vec.filled(attr.len, 0)
+    let _ = Token.copy_out(mut out.items.slice_mut(0, attr.len), data, attr.len)
+    out
+}
+
+priv fn objects(s: Session, class: u64) -> Vec<u64> needs { Token, std.Unsafe } fails { Problem } {
+    let bad = Problem { message: "Cannot enumerate PKCS#11 objects" }
+    let data = allocate(8)?
+    defer Token.free(data)
+    std.ffi.MutPtr.from_raw<u64>(data).write(class)
+    let attr = Attribute { kind: 0, value: data, len: 8 } // CKA_CLASS
+    if Token.find_init(s.api.find_init, s.id, attr, 1) != 0 { fail bad }
+    let result: Vec<u64> = []
+    {
+        errdefer { let _ = Token.session(s.api.find_end, s.id) }
+        let batch: Vec<u64> = Vec.filled(32, 0)
+        loop {
+            let n: u64 = 0
+            if Token.find(s.api.find, s.id, mut batch.items.slice_mut(0, 32), 32, mut n) != 0 ||
+                n > batch.len() || result.len() + n > 4096 { fail bad }
+            if n == 0 { break }
+            for i in 0..n { result.push(batch[i]) }
+        }
+    }
+    if Token.session(s.api.find_end, s.id) != 0 { fail bad }
+    result
+}
+
+@derive(Copy)
+struct Pair { certificate: u64, key: u64 }
+
+fn select_pair(s: Session, label: str) -> Pair needs { Token, std.Unsafe } fails { Problem } {
+    let ambiguous = Problem { message: "Multiple certificate and key pairs match. Select a unique object" }
+    let keys: Map<str, u64> = Map.new()
+    for handle in objects(s, 3)? { // CKO_PRIVATE_KEY
+        let id = attribute(s, handle, 0x102, 4096)? // CKA_ID
+        if id.is_empty() { continue }
+        let name = std.enc.hex_str(id)
+        let key = if keys.contains(name) { 0u64 } else { handle }
+        keys.insert(move name, key)
+    }
+    let pair: Option<Pair> = .None
+    for handle in objects(s, 1)? { // CKO_CERTIFICATE
+        if !label.is_empty() && attribute(s, handle, 3, 4096)? != std.bytes.of_str(label) { continue }
+        let id = std.enc.hex_str(attribute(s, handle, 0x102, 4096)?)
+        let .Some(key) = keys.lookup(id) else { continue }
+        if key == 0 || pair.is_some() { fail ambiguous }
+        pair = .Some(Pair { certificate: handle, key })
+    }
+    let .Some(selected) = pair else { fail Problem { message: "No certificate and private key with matching CKA_ID" } }
+    selected
+}
+
+fn key_type(s: Session, key: u64) -> u64 needs { Token } fails { Problem } {
+    let data = attribute(s, key, 0x100, 8)? // CKA_KEY_TYPE
+    if data.len() != 8 { fail Problem { message: "Invalid PKCS#11 key type" } }
+    std.bytes.load_u64_le(data, 0)
+}

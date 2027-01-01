@@ -5,11 +5,7 @@ Package {
     entry: "signer.main"
     deps: [Dep { name: "cbor", source: .Blood }]
     ffi: Ffi {
-        common: Link { libs: ["gnutls"] }
-        symbols: ["gnutls_pkcs11_init", "gnutls_pkcs11_add_provider",
-            "gnutls_pkcs11_deinit", "gnutls_x509_crt_init", "gnutls_x509_crt_import_url",
-            "gnutls_x509_crt_export", "gnutls_x509_crt_deinit", "gnutls_privkey_init",
-            "gnutls_privkey_import_url", "gnutls_privkey_get_pk_algorithm",
-            "gnutls_privkey_sign_hash2", "gnutls_privkey_deinit", "malloc", "memcpy", "free"]
+        linux: Link { libs: ["dl"] }
+        symbols: ["dlopen", "dlsym", "dlclose", "malloc", "memcpy", "free", "@indirect"]
     }
 }
