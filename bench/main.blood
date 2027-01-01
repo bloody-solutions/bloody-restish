@@ -1,0 +1,77 @@
+namespace bench
+
+fn fixture(n: u64) -> str {
+    let body = "{\"items\":["
+    for i in 0..n {
+        if i > 0 { body.push(",") }
+        body.push("{\"id\":$i,\"name\":\"Tea\"}")
+    }
+    body.push("]}")
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+    "${header}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+fn report(name: str, move times: Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    times.sort()
+    std.sys.Stdio.write_out("$name\t${times[15] / 1000}\t${times[29] / 1000}\n")?
+}
+
+fn measure(label: str, listener: std.os.Fd, tools: Vec<str>, args: Vec<str>, response: str, expected: Vec<str>, home: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let first = cli(tools[0], args, home)
+    let second = cli(tools[1], args, home)
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    for i in 0..34 {
+        let x: u64 = 0
+        if i % 2 == 0 { x = run(first, listener, response, expected[0])? }
+        let y = run(second, listener, response, expected[1])?
+        if i % 2 == 1 { x = run(first, listener, response, expected[0])? }
+        if i >= 3 {
+            a.push(x)
+            b.push(y)
+        }
+    }
+    report("$label  bloody-restish", move a)?
+    report("$label  restish", move b)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("Usage: bench PATH_TO_BLOODY_RESTISH PATH_TO_RESTISH")
+                return 2
+            }
+            let paths: Vec<str> = [std.sys.Fs.resolve(args[0])?, std.sys.Fs.resolve(args[1])?]
+            let dir = std.r#test.TempDir.with_prefix("bench")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let home = dir.path()
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/items"
+            std.sys.Stdio.write_out("case  tool\tmedian_us\tp95_us\n")?
+            measure("startup", listener, paths, ["--version"], "", ["bloody-restish 0.1.0", "restish version 2.3.0"], home)?
+            for n in [1u64, 1000u64, 100000u64] {
+                let last = n - 1
+                let query: Vec<str> = ["get", url.clone(), "-f", "body.items[$last].id", "-o", "json"]
+                measure("GET $n", listener, paths, query, fixture(n), ["$last", "$last"], home)?
+            }
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$path ($kind)")
+                1
+            }
+        }
+    }
+}
+
+test "fixture advertises its exact byte length and keeps IDs in order" {
+    let parts = fixture(1000).split_once("\r\n\r\n")?
+    assert parts.before.contains("Content-Length: ${parts.after.len()}\r\n")
+    let rows = std.json.Value.parse(parts.after)?.get("items")?
+    assert rows.len() == 1000
+    assert rows.at(999)?.get("id")?.as_u64() == .Some(999)
+}

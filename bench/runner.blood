@@ -1,0 +1,67 @@
+namespace bench
+
+// Wait for one request on an ephemeral loopback socket. A failed client must
+// not leave the benchmark in a blocking accept or read.
+fn ready(socket: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let queue = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut queue) }
+    std.sys.Poll.register_fd(mut queue, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut queue, mut events, .Some(5_000_000_000))? == 0 {
+        fail std.sys.io(.TimedOut, "waiting for client")
+    }
+}
+
+fn reply(listener: std.os.Fd, response: str)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    ready(listener)?
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let request = std.bytes.Bytes.new()
+    loop {
+        ready(client)?
+        if std.sys.Net.recv_upto(client, mut request, 16384)? == 0 || request.len() > 16384 {
+            fail std.sys.io(.Invalid, "missing or excessive request headers")
+        }
+        let text = request.to_str() ?? ""
+        if text.contains("\r\n\r\n") {
+            if !text.starts_with("GET /items HTTP/1.1\r\n") { fail std.sys.io(.Invalid, "unexpected request") }
+            break
+        }
+    }
+    std.sys.Net.send(client, response)?
+}
+
+fn run(cmd: std.sys.Command, listener: std.os.Fd, response: str, expected: str) -> u64
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let streams = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    let timer = std.time.Timer.start()
+    let child = std.sys.spawn_io(cmd, streams)?
+    if !response.is_empty() {
+        reply(listener, response) catch {
+            err => {
+                std.sys.IoChild.abort(move child)
+                fail err
+            }
+        }
+    }
+    let result = std.sys.IoChild.close(move child)?
+    let elapsed = timer.elapsed_ns()
+    if !(result.status is .Code { code: 0 }) || result.timed_out || result.stdout.trim() != expected {
+        std.sys.Stdio.eprintln("Unexpected output from ${cmd.program}\n${result.stderr}\n${result.stdout}")
+        fail std.sys.io(.Invalid, cmd.program)
+    }
+    elapsed
+}
+
+fn cli(binary: str, args: Vec<str>, home: str) -> std.sys.Command {
+    let cmd = std.sys.command(binary)
+    cmd.args = args.clone()
+    cmd.cwd = home.clone()
+    cmd.env = .Some(["HOME=$home", "XDG_CONFIG_HOME=$home/config", "XDG_CACHE_HOME=$home/cache",
+                     "PATH=/usr/bin:/bin", "NO_COLOR=1", "CI=true"])
+    cmd.timeout_ns = 10_000_000_000
+    cmd
+}
