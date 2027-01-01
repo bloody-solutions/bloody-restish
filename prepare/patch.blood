@@ -1,0 +1,69 @@
+namespace prepare
+
+// Keep the cached dependency untouched. Refuse changes to integration points.
+priv fn once(src: str, anchor: str, replacement: str) -> str fails { std.sys.IoError } {
+    if src.split(anchor).len() != 2 { fail std.sys.io(.Invalid, anchor) }
+    src.replace(anchor, replacement)
+}
+
+priv fn effect(src: str, prefix: str) -> str fails { std.sys.IoError } {
+    for line in src.split("\n") {
+        if line.starts_with(prefix) {
+            return once(src, line, line.replace(" fails", " needs { ClientAuth } fails"))?
+        }
+    }
+    fail std.sys.io(.Invalid, prefix)
+}
+
+fn patch(path: str, text: str) -> str fails { std.sys.IoError } {
+    let s = text.clone()
+    if path.ends_with("/app/src/main.blood") {
+        s = once(s, "TrustRoots(opts.ca_cert), tls.Unaudited",
+            "TrustRoots(opts.ca_cert), ClientSigning(opts.client_cert, opts.client_key, opts.tls_signer, opts.signer_params), tls.Unaudited")?
+    }
+    if path.ends_with("/tls/handshake.blood") {
+        s = once(s, "priv cert_request: bool", "priv cert_request: bool\n    priv offered: Vec<u16> = []\n    priv presented: Vec<Vec<u8>> = []")?
+    }
+    if path.ends_with("/tls/types.blood") {
+        s = once(s, "pub struct PeerInfo {", "pub struct PeerInfo {\n    pub certificates: Vec<Vec<u8>> = []")?
+    }
+    if path.ends_with("/handshake/wire.blood") {
+        s = once(s, "signed = true\n                let _ = hs_read_codes(msg, body, 2)?",
+            "signed = true\n                let codes = hs_read_codes(msg, body, 2)?\n                while codes.at < codes.end { fl.offered.push(hs_u16(mut codes, msg)?) }")?
+        s = once(s, "    (leaf_span, verified.leaf.key,",
+            "    for span in certs { fl.presented.push(std.slice.to_vec(span_bytes(msg, span))) }\n    (leaf_span, verified.leaf.key,")?
+        s = once(s, "chain_len: leaf.chain_len, not_after: leaf.not_after }",
+            "chain_len: leaf.chain_len, not_after: leaf.not_after, certificates: fl.presented.clone() }")?
+    }
+    if path.ends_with("/handshake/client.blood") {
+        s = once(s, "hs_establish(mut flight: Flight,", "hs_establish(mut flight: Flight, answer: [u8],")?
+        s = once(s, "if flight.cert_request {",
+            "if answer.len > 0 { client_send(mut flight, answer, mut tx) } else if flight.cert_request {")?
+        s = once(s, "let out = hs_establish(mut fl, move peer, mut tx)", """
+            let answer = client_answer(fl) catch { _ => {
+                hs_wipe_flight(mut fl)
+                hs_disarm_flight(move fl)
+                fail Error.Protocol { rule: .InternalError, at: .Finished }
+            } }
+            let out = hs_establish(mut fl, answer, move peer, mut tx)
+            """)?
+        s = effect(s, "priv fn hs_await_flight(")?
+        s = effect(s, "priv fn hs_await_hello(")?
+        s = effect(s, "priv fn hs_step(")?
+        s = once(s, "    hs_step(move hs, mut rx, mut tx)?",
+            "    provide { NoAuth } { hs_step(move hs, mut rx, mut tx)? }")?
+    }
+    if path.ends_with("/tls/unaudited.blood") {
+        s = once(s, ") -> Step fails { Error } {\n    let out = std.sync.Shared.with",
+            ") -> Step needs { ClientAuth } fails { Error } {\n    let out = std.sync.Shared.with")?
+        s = once(s, "Result<Progress, Error> = try hs.step(mut rx_buf, mut tx_buf)", "Result<Progress, Error> = try hs_step(move hs, mut rx_buf, mut tx_buf)")?
+        s = once(s, "pub layer Unaudited: Tls {", "pub layer Unaudited: Tls needs { ClientAuth } {")?
+    }
+    s
+}
+
+test "integration points must exist exactly once" {
+    assert once("call()", "call", "added")? == "added()"
+    assert (try once("other", "call", "added")).is_err()
+    assert (try once("call call", "call", "added")).is_err()
+}

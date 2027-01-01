@@ -2,26 +2,28 @@ namespace bloody_restish
 
 // Only static words are embedded. Completing a command never loads credentials or calls an API.
 priv fn completion_script(name: str) -> str fails { Problem } {
-    let commands = "api bulk cache config csv diff doctor edit links mcp plugin shell help version get head post put patch delete options query"
+    let commands = "api bulk cache cert config csv diff doctor edit links mcp plugin shell help version get head post put patch delete options query"
     let children: Vec<(str, str)> = [
-        ("api", "connect list inspect sync remove profile"),
+        ("api", "connect list inspect sync remove profile auth"),
         ("bulk", "init list status diff pull reset push"),
         ("cache", "clear list info"),
         ("config", "path show set"),
         ("mcp", "serve"),
         ("plugin", "list install debug remove"),
-        ("shell", "completion"),
+        ("shell", "completion setup"),
     ]
-    let formats = "auto raw json yaml cbor gron table csv lines ndjson"
-    let flags = "-h --help --help-all --version -i --include -S --rsh-silent -v --rsh-verbose --rsh-status --rsh-headers --rsh-ignore-status-code --rsh-no-paginate --rsh-collect --cache --rsh-no-cache --remote --force --stream --dry-run --no-editor -y --yes -L --follow --rsh-retry-unsafe"
-    let options = "-H --header --rsh-header -c --rsh-content-type -q --query --rsh-query -f --filter --rsh-filter -o --output --rsh-output-format -t --timeout --rsh-timeout -d --data -p --rsh-profile --token-env --rsh-config -s --rsh-server --oauth-device-url --oauth-token-url --oauth-client-id-env --oauth-client-secret-env --oauth-scope --expect --rsh-ca-cert --rsh-columns --rsh-sort-by --rsh-max-body-size --rsh-retry-max-wait --rsh-max-pages --rsh-max-items --rsh-retry --rsh-filter-lang --url-template -m --match --spec --ignore"
+    let formats = "auto raw json yaml cbor gron image toon table csv lines ndjson"
+    let flags = "-h --help --help-all --version -i --include -S --rsh-silent --rsh-no-browser -v --rsh-verbose --rsh-status --rsh-headers --rsh-ignore-status-code --rsh-no-paginate --rsh-collect --cache --rsh-no-cache --remote --force --stream --dry-run --no-completion --no-descriptions --no-editor -y --yes -L --follow --rsh-retry-unsafe"
+    let options = "-H --header --rsh-header -c --rsh-content-type -q --query --rsh-query -f --filter --rsh-filter -o --output --rsh-output-format --rsh-print -t --timeout --rsh-timeout -d --data -p --rsh-profile --rsh-auth --token-env --rsh-config -s --rsh-server --oauth-device-url --oauth-authorize-url --oauth-token-url --oauth-client-id-env --oauth-client-secret-env --oauth-scope --expect --rsh-ca-cert --rsh-columns --rsh-sort-by --rsh-max-body-size --rsh-retry-max-wait --rsh-max-pages --rsh-max-items --rsh-retry --rsh-filter-lang --url-template -m --match --spec --ignore --auth-plugin --auth-param-env --middleware --loader --warn-days --rsh-client-cert --rsh-client-key --rsh-tls-signer --rsh-tls-signer-param --rsh-tls-min-version"
 
     if name == "fish" {
         let out = "complete -c bloody-restish -f\ncomplete -c bloody-restish -n 'test (count (commandline -opc)) -eq 1' -a '$commands'\n"
         for pair in children {
             out.push("complete -c bloody-restish -n 'test (count (commandline -opc)) -eq 2; and test (commandline -opc)[2] = ${pair.0}' -a '${pair.1}'\n")
         }
-        out.push("complete -c bloody-restish -n 'test (count (commandline -opc)) -eq 3; and test (commandline -opc)[2] = shell; and test (commandline -opc)[3] = completion' -a 'bash zsh fish'\n")
+        out.push("complete -c bloody-restish -n 'test (count (commandline -opc)) -eq 3; and test (commandline -opc)[2] = shell; and test (commandline -opc)[3] = completion' -a 'install bash zsh fish'\n")
+        out.push("complete -c bloody-restish -n 'test (count (commandline -opc)) -eq 3; and test (commandline -opc)[2] = shell; and test (commandline -opc)[3] = setup' -a 'bash zsh fish'\n")
+        out.push("complete -c bloody-restish -n 'test (count (commandline -opc)) -eq 4; and test (commandline -opc)[2] = shell; and test (commandline -opc)[3] = completion; and test (commandline -opc)[4] = install' -a 'bash zsh fish'\n")
         out.push("complete -c bloody-restish -n 'contains -- csv (commandline -opc)' -l encode -l decode\n")
         for group in [flags.clone(), options.clone()] {
             for word in group.split_whitespace() {
@@ -30,7 +32,7 @@ priv fn completion_script(name: str) -> str fails { Problem } {
                 if group == options { out.push(" -r") }
                 if word is "-o" | "--output" | "--rsh-output-format" { out.push(" -a '$formats'") }
                 if word == "--rsh-filter-lang" { out.push(" -a 'shorthand jq'") }
-                if word is "--rsh-ca-cert" | "--spec" { out.push(" -F") }
+                if word is "--rsh-ca-cert" | "--rsh-client-cert" | "--rsh-client-key" | "--spec" { out.push(" -F") }
                 out.push("\n")
             }
         }
@@ -52,7 +54,8 @@ priv fn completion_script(name: str) -> str fails { Problem } {
     out.push("\n    case \"$$index:$$previous\" in\n        1:*) choices='$commands' ;;\n")
     for pair in children { out.push("        2:${pair.0}) choices='${pair.1}' ;;\n") }
     out.push("""
-            3:completion) choices='bash zsh fish' ;;
+            3:completion) choices='install bash zsh fish' ;;
+            3:setup|4:install) choices='bash zsh fish' ;;
             *:-o|*:--output|*:--rsh-output-format) choices='$formats' ;;
             *:--rsh-filter-lang) choices='shorthand jq' ;;
         esac
@@ -69,13 +72,4 @@ priv fn completion_script(name: str) -> str fails { Problem } {
         out.push("if [[ $$funcstack[1] == _bloody-restish ]]; then _bloody_restish; else compdef _bloody_restish bloody-restish; fi\n")
     }
     out
-}
-
-fn shell(opts: Options) -> u8 needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    let usage = "Use shell completion bash|zsh|fish"
-    if opts.help { std.sys.Stdio.write_out("$usage\n")?; return 0 }
-    if opts.words.len() != 3 || opts.words[1] != "completion" { fail Problem { message: usage } }
-    let script = completion_script(opts.words[2])?
-    std.sys.Stdio.write_out(script)?
-    0
 }

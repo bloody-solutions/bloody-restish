@@ -1,0 +1,63 @@
+namespace bloody_restish
+
+priv fn plugin_http(msg: cbor.Value, opts: Options, id: str) -> Vec<u8>
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let bad = Problem { message: "Invalid delegated request" }
+    let name = plugin_field(msg, "method")
+    let method = if name.is_empty() { http.Method.Get } else { verb(name) ?? (fail bad) }
+    let uri = plugin_field(msg, "uri")
+    if uri.is_empty() { fail bad }
+    let settings = Options { timeout_ms: opts.timeout_ms, ca_cert: opts.ca_cert.clone(), max_mib: opts.max_mib,
+        cache: opts.cache, no_cache: opts.no_cache, retries: opts.retries, retry_wait_ms: opts.retry_wait_ms }
+    if msg.get_text("no_cache") == .Some(.Bool { v: true }) { settings.no_cache = true }
+    let timeout = (msg.get_text("timeout") ?? .Null).as_i64() ?? 0
+    if timeout < 0 || timeout > 3600 { fail bad }
+    if timeout > 0 { settings.timeout_ms = timeout.to_u64() * 1000 }
+    let ttl = (msg.get_text("cache_ttl") ?? .Null).as_i64() ?? 0
+    if ttl > 0 { settings.headers.push("Cache-Control: max-age=$ttl") }
+    if msg.get_text("headers") is .Some(.Map { entries }) {
+        for h in entries {
+            let .Text { v: key } = h.key else { fail bad }
+            let .Text { v: value } = h.value else { fail bad }
+            if key.contains(":") { fail bad }
+            settings.headers.push("$key: $value")
+        }
+    }
+    let key = uri[0..(uri.find("/") ?? uri.len())]
+    let target = uri.clone()
+    if valid_name(key) && std.sys.Fs.exists(file_for(key)?)? {
+        let record = load_api(key)?
+        settings.profile = opts.profile.clone()
+        let base = profile_base(key, record.base, mut settings)?
+        target = "$base${uri[key.len()..uri.len()]}"
+    }
+    let content = plugin_field(msg, "content_type")
+    if !content.is_empty() { settings.headers.push("Content-Type: $content") }
+    let body: http.ClientBody = match msg.get_text("body") {
+        .None | .Some(.Null) => .Empty,
+        .Some(.Bytes { v }) => .Bytes { data: v.clone() },
+        .Some(val) => .Json { data: csv_json(val)?.encode() },
+    }
+    let req = request(method, target, settings, move body)?
+    let resp = fetch_request(req, settings)?
+    let e = plugin_reply("http", id, 4)
+    e.text("status"); e.u64(resp.status.to_u64())
+    e.text("url"); e.text(req.url)
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for h in resp.headers.entries() {
+        if seen.insert(std.text.ascii_lower_str(h.name)) { names.push(h.name.clone()) }
+    }
+    e.text("headers"); e.map(names.len())
+    for header in names {
+        let values = resp.headers.get_all(header)
+        e.text(header); e.array(values.len())
+        for value in values { e.text(value) }
+    }
+    e.text("body")
+    let filter = plugin_field(msg, "filter")
+    if filter.is_empty() && resp.body.is_empty() { e.null() }
+    else if filter.is_empty() && (try response_text(resp)).is_err() && !is_cbor(media_type(resp)) { e.bytes(resp.bytes()) }
+    else { e.raw(cbor_encode(select_value(resp, filter)?)?) }
+    e.finish()
+}

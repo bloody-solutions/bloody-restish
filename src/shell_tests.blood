@@ -2,7 +2,7 @@ namespace bloody_restish
 
 test "shell completion emits static commands, options and formats" {
     for name in ["bash", "zsh", "fish"] {
-        provide { std.sys.Stdio.Capture } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs } {
             let opts = parse(["shell", "completion", name.clone()])?
             assert shell(opts)? == 0
             let code = std.sys.Stdio.Capture.stdout_text()?
@@ -19,7 +19,7 @@ test "shell completion emits static commands, options and formats" {
 
 test "shell completion rejects arbitrary script names and prints help" {
     assert (try completion_script("bash; echo bad")).is_err()
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs } {
         assert shell(parse(["shell", "--help"])?)? == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("bash|zsh|fish")
     }

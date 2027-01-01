@@ -1,0 +1,59 @@
+namespace bloody_restish
+
+priv fn credential_header(name: str) -> bool {
+    let key = std.text.ascii_lower_str(name)
+    key is "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "api-key" |
+        "x-api-key" | "x-auth-token" || key.ends_with("-token") || key.ends_with("-secret")
+}
+
+priv fn hook_headers(mut e: cbor.Encoder, headers: http.ClientHeaders, secrets: bool) {
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for h in headers.entries() {
+        if seen.insert(std.text.ascii_lower_str(h.name)) { names.push(h.name.clone()) }
+    }
+    e.text("headers"); e.map(names.len())
+    for name in names {
+        e.text(name)
+        if !secrets && credential_header(name) {
+            e.array(1); e.text("<redacted>")
+            continue
+        }
+        let values = headers.get_all(name)
+        e.array(values.len())
+        for value in values { e.text(value) }
+    }
+}
+
+priv fn hook_update(mut headers: http.ClientHeaders, update: cbor.Value, request: bool, secure: bool)
+    fails { Problem } {
+    let bad = Problem { message: "Invalid plugin header update" }
+    if !(update is .Map { .. }) { fail bad }
+    let .Some(field) = update.get_text("headers") else { return }
+    let .Map { entries } = field else { fail bad }
+    let seen: Set<str> = Set.new()
+    for pair in entries {
+        let .Text { v: key } = pair.key else { fail bad }
+        if !seen.insert(std.text.ascii_lower_str(key)) { fail bad }
+        if request && !http.is_valid_request_header(key, "") { fail bad }
+        let values: Vec<str> = []
+        match pair.value {
+            .Text { v } => values.push(v.clone()),
+            .Array { items } => {
+                for item in items {
+                    let .Text { v } = item else { fail bad }
+                    values.push(v.clone())
+                }
+            },
+            .Null => (),
+            _ => fail bad,
+        }
+        if values == ["<redacted>"] && credential_header(key) { continue }
+        headers.remove(key)
+        for value in values {
+            if request && credential_header(key) && !secure { fail Problem { message: "Plugin credentials require HTTPS" } }
+            if request && !http.is_valid_request_header(key, value) { fail bad }
+            headers.append(key, value) catch { _ => fail bad }
+        }
+    }
+}

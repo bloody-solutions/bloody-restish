@@ -1,0 +1,54 @@
+namespace signer
+
+// Stdin belongs to the CBOR protocol. Read a PIN only from the controlling
+// terminal, restore echo on all exits and wipe the temporary buffers.
+priv fn prompt_pin() -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError } {
+    let tty = std.sys.Fs.open("/dev/tty", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move tty)
+    let saved = std.sys.Tty.raw_mode(tty)?
+    defer {
+        let _ = try std.sys.Tty.restore(tty, saved)
+        let _ = try std.sys.Fs.write_all(tty, "\n")
+    }
+    std.sys.Fs.write_all(tty, "PKCS#11 PIN: ")?
+    let pin = std.bytes.Bytes.with_capacity(1024)
+    errdefer pin.zeroize()
+    let chunk = std.bytes.Bytes.new()
+    defer chunk.zeroize()
+    let cancelled = std.sys.io(.Invalid, "/dev/tty")
+    loop {
+        chunk.zeroize()
+        if std.sys.Fs.read_some(tty, mut chunk)? == 0 { fail cancelled }
+        for c in chunk.view_of() {
+            if c == 3 || c == 4 { fail cancelled }
+            if c == 13 || c == 10 { return pin }
+            if c == 8 || c == 127 {
+                if !pin.is_empty() { pin.truncate_zeroize(pin.len() - 1) }
+            } else {
+                if pin.len() >= 1024 { fail cancelled }
+                pin.push_byte(c)
+            }
+        }
+    }
+}
+
+fn login(s: Session, move params: cbor.Value) -> bool
+    needs { Token, std.sys.Env, std.sys.Fs, std.sys.Tty } fails { Problem } {
+    if field(params, "login_not_supported").trim() is "true" | "1" { return false }
+    let env = field(params, "pin_env").trim()
+    let pin = match take_field(move params, "pin") { .Text { v } => v, _ => "" }
+    defer std.text.zeroize(mut pin)
+    if pin.is_empty() {
+        if env.is_empty() { env = "PKCS11_PIN" }
+        pin = std.sys.Env.var(env) ?? ""
+    }
+    let code = if pin.is_empty() {
+        let entry = prompt_pin() catch { _ => fail Problem { message: "Set PKCS11_PIN or provide a controlling terminal" } }
+        defer entry.zeroize()
+        if entry.is_empty() { fail Problem { message: "A PIN is required" } }
+        Token.login(s.api.login, s.id, 1, entry.view_of())
+    } else { Token.login(s.api.login, s.id, 1, pin) }
+    if code == 0x100 { return false } // CKR_USER_ALREADY_LOGGED_IN
+    if code != 0 { fail Problem { message: "PKCS#11 login failed" } }
+    true
+}

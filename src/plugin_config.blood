@@ -1,0 +1,52 @@
+namespace bloody_restish
+
+priv fn plugin_config(msg: cbor.Value, kind: str, id: str, fallback: str) -> Vec<u8>
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if kind == "list-apis" {
+        let dir = directory()?
+        let names: Vec<str> = []
+        if std.sys.Fs.exists(dir)? {
+            for entry in std.sys.Fs.list(dir)? {
+                if !entry.name.ends_with(".json") { continue }
+                let name = entry.name[0..entry.name.len()-5]
+                if valid_name(name) { names.push(name.clone()) }
+            }
+        }
+        names.sort()
+        let e = plugin_reply(kind, id, 1)
+        e.text("apis"); e.array(names.len())
+        for name in names { e.text(name) }
+        return e.finish()
+    }
+    let api = plugin_field(msg, if kind == "api-spec" { "name" } else { "api" })
+    if api.is_empty() && kind == "config-read" { return plugin_reply(kind, id, 0).finish() }
+    let record = load_api(api)?
+    let profiles = read_profiles(profiles_path(api)?)?
+    if kind == "list-profiles" {
+        let e = plugin_reply(kind, id, 2)
+        e.text("api"); e.text(api)
+        let names: Vec<str> = []
+        for key in profiles.keys_view() { names.push(key.clone()) }
+        names.sort()
+        e.text("profiles"); e.array(names.len())
+        for name in names { e.text(name) }
+        return e.finish()
+    }
+    let profile = plugin_field(msg, "profile")
+    if profile.is_empty() { profile = fallback.clone() }
+    let base = if profiles.lookup(profile) is .Some(item) { base_url(item.base)? }
+        else if profile.is_empty() || profile == "default" { record.base.clone() }
+        else { return plugin_failure(kind, id, "Unknown profile") }
+    if kind == "config-read" {
+        let e = plugin_reply(kind, id, 1)
+        e.text("base_url"); e.text(base)
+        return e.finish()
+    }
+    let e = plugin_reply(kind, id, 5)
+    e.text("name"); e.text(api)
+    e.text("profile"); e.text(if profile.is_empty() { "default" } else { profile })
+    e.text("content_type"); e.text("application/json")
+    e.text("raw"); e.bytes(record.spec)
+    plugin_operations(mut e, record.spec)?
+    e.finish()
+}

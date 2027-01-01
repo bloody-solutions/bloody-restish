@@ -1,0 +1,97 @@
+namespace bloody_restish
+
+test "shell setup needs opt-in and dry run writes no files even with yes" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let rejected: Option<u8> = try shell(parse(["shell", "setup", "bash"])?)
+        assert rejected.is_none()
+        assert shell(parse(["shell", "setup", "bash", "--dry-run", "--yes"])?)? == 0
+        let log = std.sys.Stdio.Capture.stdout_text()?
+        assert log.contains("Would write /home/.bashrc")
+        assert log.contains("/home/.config/bloody-restish/completions/bloody-restish.bash")
+        assert !std.sys.Fs.exists("/home")?
+    }
+}
+
+test "shell setup preserves user commands, follows ZDOTDIR and quotes paths once" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Env.Test.set("ZDOTDIR", "/dot")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/custom dir/o'neil")
+        std.sys.Fs.make_dir_all("/dot")?
+        std.sys.Fs.write_atomic("/dot/.zshrc", "export EXISTING=1")?
+        let opts = parse(["shell", "setup", "zsh", "-y"])?
+        assert shell(opts)? == 0
+        let first = std.sys.Fs.read_text("/dot/.zshrc")?
+        assert first.starts_with("export EXISTING=1\n") && first.contains("noglob bloody-restish")
+        assert first.contains("source '/custom dir/o'\\''neil/")
+        assert !std.sys.Fs.exists("/home/.zshrc")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert shell(opts)? == 0
+        assert std.sys.Fs.read_text("/dot/.zshrc")? == first
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Unchanged /dot/.zshrc")
+    }
+}
+
+test "shell completion installs without a wrapper and setup can omit completion" {
+    for name in ["bash", "zsh", "fish"] {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs } {
+            std.sys.Env.Test.set("HOME", "/home")
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+            let rc = if name == "fish" { "/config/fish/config.fish" } else { "/home/.${name}rc" }
+            let file = if name == "fish" { "/config/fish/completions/bloody-restish.fish" }
+                else { "/config/bloody-restish/completions/bloody-restish.$name" }
+            assert shell(parse(["shell", "setup", name.clone(), "--yes", "--no-completion"])?)? == 0
+            assert std.sys.Fs.read_text(rc)?.contains(shell_wrapper(name))
+            assert !std.sys.Fs.exists(file)?
+            assert shell(parse(["shell", "completion", "install", name.clone(), "--no-descriptions", "-y"])?)? == 0
+            assert std.sys.Fs.read_text(file)? == script_file(completion_script(name)?)
+            assert std.sys.Fs.read_text(rc)?.contains("source ") == (name != "fish")
+        }
+    }
+}
+
+test "shell installer refuses collisions and changed scripts before touching startup" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let opts = parse(["shell", "setup", "bash", "--yes"])?
+        let dir = "/home/.config/bloody-restish/completions"
+        let file = "$dir/bloody-restish.bash"
+        std.sys.Fs.make_dir_all(dir)?
+        for source in ["unrelated", "${script_file("a")}extra"] {
+            std.sys.Fs.write_atomic(file, source)?
+            let failed: Option<u8> = try shell(opts)
+            assert failed.is_none() && std.sys.Fs.read_text(file)? == source
+            assert !std.sys.Fs.exists("/home/.bashrc")?
+        }
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.write_atomic("/home/.bashrc", "# >>> bloody-restish setup >>>\nchanged\n")?
+        let failed: Option<u8> = try shell(opts)
+        assert failed.is_none() && !std.sys.Fs.exists(file)?
+    }
+}
+
+test "shell installation refuses linked startup files and directories" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Fs.make_dir_all("/home")?
+        std.sys.Fs.symlink("/outside", "/home/.bashrc")?
+        let failed: Option<u8> = try shell(parse(["shell", "setup", "bash", "--yes"])?)
+        assert failed.is_none() && !std.sys.Fs.exists("/home/.config")?
+        std.sys.Fs.symlink("/external", "/home/.config")?
+        let other: Option<u8> = try shell(parse(["shell", "completion", "install", "fish", "--yes"])?)
+        assert other.is_none() && !std.sys.Fs.exists("/external")?
+    }
+}
+
+test "shell setup preserves existing aliases without installing a partial script" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Fs.make_dir_all("/home")?
+        let alias = "alias bloody-restish='custom'"
+        std.sys.Fs.write_atomic("/home/.zshrc", alias)?
+        let rejected: Option<u8> = try shell(parse(["shell", "setup", "zsh", "--yes"])?)
+        assert rejected.is_none() && std.sys.Fs.read_text("/home/.zshrc")? == alias
+        assert !std.sys.Fs.exists("/home/.config")?
+    }
+}

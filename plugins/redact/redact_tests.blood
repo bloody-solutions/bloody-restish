@@ -1,0 +1,83 @@
+namespace redact
+
+fn message(body: [u8], header: str = "Content-Type") -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.map(3)
+    e.text("type"); e.text("response-middleware")
+    e.text("request"); e.map(1); e.text("uri"); e.text("https://example.test/items")
+    e.text("response"); e.map(3)
+    e.text("status"); e.u64(200)
+    e.text("headers"); e.map(1); e.text(header); e.array(1); e.text("test")
+    e.text("body"); e.raw(body)
+    e.finish()
+}
+
+test "manifest requests only the response hook" {
+    let m = cbor.decode(manifest())?
+    assert m.get_text("name") == .Some(.Text { v: "redact" })
+    assert m.get_text("restish_api_version") == .Some(.Unsigned { v: 2 })
+    assert m.get_text("hooks") == .Some(.Array { items: [.Text { v: "response-middleware" }] })
+    assert m.get_text("needs_auth_secrets").is_none()
+}
+
+test "mask nested credentials, custom keys and headers while preserving numeric values" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOODY_REDACT_FIELDS", "email, full_name")
+        let e = cbor.Encoder.new()
+        e.map(1); e.text("items"); e.array(2)
+        e.map(4)
+        e.text("id"); e.u64(std.u64.MAX)
+        e.text("fullName"); e.text("Ada")
+        e.text("api-Key"); e.text("example")
+        e.text("credentials"); e.map(1); e.text("owner"); e.text("Ada")
+        e.map(2); e.text("refresh_token"); e.text("example")
+        e.text("visible"); e.bool(true)
+        std.sys.Stdio.Capture.feed(message(e.finish(), "Set-Cookie"))
+        run()?
+        let out = cbor.decode(std.sys.Stdio.Capture.stdout_bytes())?
+        let response = out.get_text("response") ?? .Null
+        let masked: cbor.Value = .Text { v: MASK }
+        assert (response.get_text("headers") ?? .Null).get_text("Set-Cookie") == .Some(masked.clone())
+        let body = response.get_text("body") ?? .Null
+        let .Some(.Array { items }) = body.get_text("items") else { fail Invalid {} }
+        assert items.len() == 2 && items[0].get_text("id") == .Some(.Unsigned { v: std.u64.MAX })
+        for key in ["fullName", "api-Key", "credentials"] { assert items[0].get_text(key) == .Some(masked.clone()) }
+        assert items[1].get_text("refresh_token") == .Some(masked.clone())
+        assert items[1].get_text("visible") == .Some(.Bool { v: true })
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "unchanged bodies and unrelated headers stay out of the reply" {
+    let names = extra_names("")?
+    let body = cbor.Encoder.new()
+    body.map(1); body.text("token_count"); body.u64(3)
+    let raw = body.finish()
+    let unchanged = cbor.decode(filter(message(raw), names)?)?
+    assert unchanged == .Map { entries: [] }
+    let out = cbor.decode(filter(message(raw, "X-API-Key"), names)?)?
+    let update = out.get_text("response") ?? .Null
+    assert update.get_text("body").is_none() && update.get_text("headers").is_some()
+    assert out.get_text("request").is_none()
+}
+
+test "case and separators normalise, extra names cannot disable defaults" {
+    let names = extra_names("Email, Account.ID")?
+    for key in ["EMAIL", "account_id", "privateKey", "X-Auth-Token", "pass word", "OTP", "Proxy-Authorization"] {
+        assert sensitive(key, names)
+    }
+    for key in ["publicKey", "tokenCount", "name", "email_address"] { assert !sensitive(key, names) }
+    assert (try extra_names("email,,name")).is_err()
+}
+
+test "invalid, duplicate, binary or unstructured data produces no response" {
+    for data in [manifest(), message([0xff]), message([0x41, 0x61]), message([0x61, 0x61]),
+                 message([0xa2, 0x61, 0x61, 0x01, 0x61, 0x61, 0x02])] {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Stdio.Capture.feed(data)
+            let result: Option<()> = try run()
+            assert result.is_none()
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        }
+    }
+}

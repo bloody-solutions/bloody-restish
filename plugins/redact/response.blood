@@ -1,0 +1,42 @@
+namespace redact
+
+// Return only the headers to replace. The host can supply placeholder
+// values, so decide by header name alone.
+priv fn masked_headers(resp: cbor.Value, names: Set<str>) -> Vec<str> fails { Invalid } {
+    let keys: Vec<str> = []
+    let headers = resp.get_text("headers") ?? .Null
+    if headers is .Null { return keys }
+    let .Map { entries } = headers else { fail Invalid {} }
+    let seen: Set<str> = Set.new()
+    for pair in entries {
+        let .Text { v: key } = pair.key else { fail Invalid {} }
+        if !seen.insert(std.text.ascii_lower_str(key)) { fail Invalid {} }
+        if sensitive(key, names) { keys.push(key.clone()) }
+    }
+    keys
+}
+
+fn filter(input: [u8], names: Set<str>) -> Vec<u8> fails { Invalid, cbor.Error } {
+    let msg = cbor.decode_with(input, cbor.Options {
+        max_depth: 64, max_items: 500_000, max_bytes: 16 * 1024 * 1024, reject_duplicate_keys: true,
+    })?
+    if msg.get_text("type") != .Some(.Text { v: "response-middleware" }) { fail Invalid {} }
+    let .Some(response) = msg.get_text("response") else { fail Invalid {} }
+    let .Some(body) = response.get_text("body") else { fail Invalid {} }
+    if !(body is .Map { .. } | .Array { .. } | .Null) { fail Invalid {} }
+    let headers = masked_headers(response, names)?
+    let encoded = cbor.Encoder.new()
+    let changed = write_body(mut encoded, body, names)?
+    let out = cbor.Encoder.new()
+    if !changed && headers.is_empty() { out.map(0); return out.finish() }
+    out.map(1)
+    out.text("response")
+    out.map(if changed && !headers.is_empty() { 2 } else { 1 })
+    if changed { out.text("body"); out.raw(encoded.finish()) }
+    if !headers.is_empty() {
+        out.text("headers")
+        out.map(headers.len())
+        for key in headers { out.text(key); out.text(MASK) }
+    }
+    out.finish()
+}

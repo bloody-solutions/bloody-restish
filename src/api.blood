@@ -9,8 +9,9 @@ fn fetch_text(url: str, opts: Options) -> str
 }
 
 fn api(opts: Options) -> u8
-    needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, http.Client, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let words = opts.words
+    if words.len() >= 2 && words[1] == "auth" { return auth_command(opts)? }
     if words.len() >= 2 && words[1] == "profile" { return save_profile(opts)? }
     if words.len() == 2 && words[1] == "list" {
         let dir = directory()?
@@ -31,6 +32,8 @@ fn api(opts: Options) -> u8
     let path = file_for(name)?
     if words.len() == 3 && words[1] == "remove" {
         clear_profiles(name)?
+        let bindings = auth_path(name)?
+        if std.sys.Fs.exists(bindings)? { std.sys.Fs.remove(bindings)? }
         std.sys.Fs.remove(path)?
         return 0
     }
@@ -52,7 +55,7 @@ fn api(opts: Options) -> u8
             if source.origin() != site.origin() { fail Problem { message: "Use a local file for a cross-origin spec" } }
             fetch_text(url, opts)?
         } else { read_text(opts.spec)? }
-    let spec = spec_json(raw)?
+    let spec = spec_json(plugin_spec(raw, opts, base)?)?
     let help = operations(spec)?
     let record = Connection { base: move base, spec: move spec }
     std.sys.Fs.make_dir_all(directory()?)?

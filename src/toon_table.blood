@@ -1,0 +1,37 @@
+namespace bloody_restish
+
+// Tabular syntax is lossless only when every row has the same keys and
+// every value is a primitive. Sort each row independently of input order.
+priv fn toon_table(arr: std.json.Value, pad: str, mut result: str) -> bool fails { Problem } {
+    let .List { items } = arr else { return false }
+    if items.len() == 0 { return false }
+    let .Object { keys, .. } = items.get(0) else { return false }
+    if keys.len() == 0 { return false }
+    let columns = toon_order(items.get(0))
+    let out = ""
+    out.push("{")
+    for j in 0..columns.len() {
+        if j != 0 { out.push(",") }
+        out.push(toon_key(keys.get(columns[j])))
+    }
+    out.push("}:\n")
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let .Object { keys: names, values } = row else { return false }
+        if names.len() != keys.len() { return false }
+        let order = toon_order(row)
+        out.push(pad)
+        for j in 0..order.len() {
+            let item = values.get(order[j])
+            if names.get(order[j]) != keys.get(columns[j]) || item.is_array() || item.is_object() {
+                return false
+            }
+            if j != 0 { out.push(",") }
+            out.push(toon_scalar(item))
+        }
+        out.push("\n")
+        toon_limit(out)?
+    }
+    result.push(out)
+    true
+}

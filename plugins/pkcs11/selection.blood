@@ -1,0 +1,81 @@
+namespace signer
+
+struct Selector { label: str, serial: str, slot: Option<u64> }
+
+fn param(params: cbor.Value, name: str, alias: str) -> str fails { Problem } {
+    let value = field(params, name).trim()
+    let other = field(params, alias).trim()
+    if !value.is_empty() && !other.is_empty() && value != other {
+        fail Problem { message: "Conflicting PKCS#11 parameter aliases" }
+    }
+    if value.is_empty() { other } else { value }
+}
+
+fn module_path(params: cbor.Value) -> str needs { std.sys.Env, std.sys.Fs }
+    fails { Problem, std.sys.IoError } {
+    let module = param(params, "module", "path")?
+    if module.is_empty() { module = std.sys.Env.var("PKCS11_MODULE_PATH") ?? "" }
+    if module.is_empty() {
+        for lib in ["/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so", "/usr/lib/pkcs11/opensc-pkcs11.so",
+                    "/usr/lib64/pkcs11/opensc-pkcs11.so", "/opt/homebrew/lib/opensc-pkcs11.so",
+                    "/usr/local/lib/opensc-pkcs11.so"] {
+            if std.sys.Fs.exists(lib)? { return lib.clone() }
+        }
+    }
+    if !std.path.is_abs(module) || module.contains("\0") {
+        fail Problem { message: "Provide an absolute PKCS#11 module path" }
+    }
+    module
+}
+
+fn selector(params: cbor.Value) -> Selector fails { Problem } {
+    if params is .Map { entries } {
+        for entry in entries {
+            if !(entry.key is .Text { .. }) || !(entry.value is .Text { .. }) {
+                fail Problem { message: "PKCS#11 parameters must be strings" }
+            }
+        }
+    } else if !(params is .Null) { fail Problem { message: "Expected a map of PKCS#11 parameters" } }
+    let label = param(params, "token_label", "label")?
+    let serial = param(params, "token_serial", "serial")?
+    let slot = field(params, "slot").trim()
+    if (!label.is_empty() && !serial.is_empty()) || (!slot.is_empty() && (!label.is_empty() || !serial.is_empty())) {
+        fail Problem { message: "Select at most one token by label, serial or slot" }
+    }
+    let id: Option<u64> = .None
+    if !slot.is_empty() {
+        let n = std.num.parse_u64(slot) catch { _ => fail Problem { message: "Invalid token slot" } }
+        id = .Some(n)
+    }
+    Selector { label, serial, slot: id }
+}
+
+// CK_TOKEN_INFO begins with label[32], manufacturerID[32], model[16] and serialNumber[16].
+priv fn matches(sel: Selector, slot: u64, info: [u8]) -> bool {
+    if sel.slot is .Some(id) { return slot == id }
+    if !sel.label.is_empty() { return std.text.from_utf8_lossy(info[0..32]).trim() == sel.label }
+    if !sel.serial.is_empty() { return std.text.from_utf8_lossy(info[80..96]).trim() == sel.serial }
+    true
+}
+
+fn choose_slot(api: Functions, sel: Selector) -> u64 needs { Token } fails { Problem } {
+    let slots: Vec<u64> = Vec.filled(4096, 0)
+    let count = slots.len()
+    if Token.slots(api.slots, 1, mut slots.items.slice_mut(0, 4096), mut count) != 0 || count > slots.len() {
+        fail Problem { message: "Cannot list PKCS#11 slots" }
+    }
+    let selected: Option<u64> = .None
+    for i in 0..count {
+        let slot = slots[i]
+        if sel.slot is .Some(id) && slot != id { continue }
+        let info: Vec<u8> = Vec.filled(256, 0)
+        if Token.info(api.info, slot, mut info.items.slice_mut(0, 256)) != 0 {
+            fail Problem { message: "Cannot read token information" }
+        }
+        if !matches(sel, slot, info) { continue }
+        if selected.is_some() { fail Problem { message: "Multiple tokens match. Set token_label, token_serial or slot" } }
+        selected = .Some(slot)
+    }
+    let .Some(id) = selected else { fail Problem { message: "No matching PKCS#11 token" } }
+    id
+}

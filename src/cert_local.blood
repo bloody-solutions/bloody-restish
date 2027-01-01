@@ -1,0 +1,80 @@
+namespace bloody_restish
+
+// Display common X.500 attributes. Preserve unknown OIDs and binary values as hex.
+priv fn cert_attribute(oid: [u8]) -> str {
+    if oid.len() == 3 && oid[0] == 0x55 && oid[1] == 0x04 {
+        match oid[2] {
+            3 => return "CN", 5 => return "serialNumber", 6 => return "C", 7 => return "L",
+            8 => return "ST", 10 => return "O", 11 => return "OU", _ => (),
+        }
+    }
+    "oid:${std.enc.hex_str(oid)}"
+}
+
+priv fn cert_dn(der: Vec<u8>, span: std.bytes.Span) -> str fails { tls.BadDer } {
+    if der.len() > 0xffffffff { fail tls.BadDer { at: 0 } }
+    let body = tls.DerReader.new(der).over(span)?
+    let name = body.expect(der, 0x30)?
+    body.finish()?
+    let seq = body.enter(name)?
+    let parts: Vec<str> = []
+    while !seq.done() {
+        let rdns = seq.expect(der, 0x31)?
+        let set = seq.enter(rdns)?
+        while !set.done() {
+            let item = set.expect(der, 0x30)?
+            let pair = set.enter(item)?
+            let oid = pair.expect(der, 0x06)?
+            let tag = cert_attribute(der.view_span(oid.body))
+            let value = pair.next(der)?
+            pair.finish()?
+            let bytes = der.view_span(value.body)
+            let text = if value.tag is 0x0c | 0x13 | 0x16 {
+                std.text.from_utf8_lossy(bytes)
+            } else { "#${std.enc.hex_str(bytes)}" }
+            parts.push("$tag=$text")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+@derive(std.Json)
+priv struct CertDetails {
+    subject: str,
+    issuer: str,
+    names: Vec<str>,
+    not_before: str,
+    not_after: str,
+    expiry_unix: i64,
+}
+
+priv fn cert_details(der: Vec<u8>) -> CertDetails fails { Problem } {
+    let bad = Problem { message: "Invalid or unsupported certificate" }
+    let cert = tls.Cert.parse(der) catch { _ => fail bad }
+    let names: Vec<str> = []
+    let sans = cert.sans(der) catch { _ => fail bad }
+    for san in sans {
+        names.push(match san {
+            .Dns(s) => "DNS:$s", .Ip(ip) => "IP:${ip.text()}",
+            .Email(s) => "email:$s", .Uri(s) => "URI:$s",
+        })
+    }
+    CertDetails {
+        subject: cert_dn(der, cert.subject) catch { _ => fail bad },
+        issuer: cert_dn(der, cert.issuer) catch { _ => fail bad },
+        names: move names, not_before: cert_date(cert.not_before), not_after: cert_date(cert.not_after),
+        expiry_unix: cert.not_after,
+    }
+}
+
+priv fn cert_local(path: str) -> Vec<CertDetails> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let pem = std.sys.Fs.read_regular_bounded(path, 4 * 1024 * 1024)?
+    let chain = tls.cfg_chain_pem(pem) catch { _ => fail Problem { message: "Expected a PEM certificate chain" } }
+    cert_chain(chain)?
+}
+
+priv fn cert_chain(chain: Vec<Vec<u8>>) -> Vec<CertDetails> fails { Problem } {
+    let result: Vec<CertDetails> = []
+    for der in chain { result.push(cert_details(der)?) }
+    result
+}

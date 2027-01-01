@@ -1,0 +1,62 @@
+namespace bloody_restish
+
+// An imported document may describe credentials but never chooses an
+// environment variable. Pin bindings to a profile, base and header.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Binding { base: str, header: str, env: str, bearer: bool }
+
+priv fn auth_path(name: str) -> str needs { std.sys.Env } fails { Problem } {
+    if !valid_name(name) { fail Problem { message: "Invalid API name" } }
+    std.path.join(directory()?, "auth/$name.json")
+}
+
+priv fn auth_read(path: str) -> Map<str, Binding> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return Map.new() }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536)?
+    std.json.decode_bytes<Map<str, Binding>>(bytes) catch { _ => fail Problem { message: "Invalid auth bindings" } }
+}
+
+priv fn auth_scheme(api: Connection, id: str, base: str, env: str) -> Binding fails { Problem } {
+    let bad = Problem { message: "Expected a named OpenAPI bearer, OAuth or header API key scheme" }
+    if id.is_empty() || id.contains("+") || id.contains("/") || id.len() > 128 { fail bad }
+    if env.is_empty() { fail Problem { message: "Name a credential variable with --token-env" } }
+    check_profile(base, env)?
+    let doc = std.json.Doc.parse(api.spec) catch { _ => fail bad }
+    let .Some(parts) = doc.root().get("components") else { fail bad }
+    let .Some(schemes) = parts.get("securitySchemes") else { fail bad }
+    let .Some(scheme) = schemes.get(id) else { fail bad }
+    let kind = doc_text(scheme, "type")
+    let bearer = kind is "oauth2" | "openIdConnect" ||
+        (kind == "http" && std.text.eq_ignore_ascii_case(doc_text(scheme, "scheme"), "bearer"))
+    if !bearer && !(kind == "apiKey" && doc_text(scheme, "in") == "header") { fail bad }
+    let header = if bearer { "Authorization" } else { doc_text(scheme, "name") }
+    if !http.is_valid_request_header(header, "token") { fail bad }
+    Binding { base: base.clone(), header, env: env.clone(), bearer }
+}
+
+fn auth_apply(api: Connection, base: str, mut opts: Options) needs { std.sys.Env, std.sys.Fs }
+    fails { Problem, std.sys.IoError } {
+    if opts.auth.is_empty() { return }
+    if !opts.server.is_empty() || !opts.middleware.is_empty() || !opts.auth_plugin.is_empty() ||
+        opts.parts.contains("H") || opts.cache { fail Problem { message: "Keep API bindings on their configured origin without hooks, cache or header previews" } }
+    let bindings = auth_read(auth_path(opts.words[0])?)?
+    for id in opts.auth.split("+") {
+        let .Some(b) = bindings.lookup("${opts.profile}/$id") else { fail Problem { message: "Missing binding. Use api auth add" } }
+        let current = auth_scheme(api, id, base, b.env)?
+        if b.base != base || current.header != b.header || current.bearer != b.bearer {
+            fail Problem { message: "API identity or security scheme changed. Rebind this credential" }
+        }
+        for item in opts.headers {
+            if (try item.split_once(":")) is .Ok(h) && std.text.eq_ignore_ascii_case(h.before.trim(), b.header) {
+                fail Problem { message: "Duplicate credential header" }
+            }
+        }
+        let .Some(value) = std.sys.Env.var_non_empty(b.env) else { fail Problem { message: "Missing ${b.env}" } }
+        if !http.is_valid_request_header(b.header, value) || (b.bearer && !bearer_token(value)) {
+            fail Problem { message: "Invalid credential" }
+        }
+        let prefix = if b.bearer { "Bearer " } else { "" }
+        opts.headers.push("${b.header}: $prefix$value")
+    }
+}

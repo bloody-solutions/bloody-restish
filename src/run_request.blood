@@ -16,7 +16,7 @@ fn body_for(opts: Options, fields: Vec<str>, implicit_stdin: bool) -> http.Clien
 }
 
 fn run_request(opts: Options, external: bool) -> u8
-    needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client } fails { Problem, std.sys.IoError } {
+    needs { OAuthBrowser, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client } fails { Problem, std.sys.IoError } {
     let words = opts.words
     let first = words[0]
     let formatter: Option<(Formatter, str)> = if external {
@@ -35,6 +35,7 @@ fn run_request(opts: Options, external: bool) -> u8
         }
         let op = named_operation(record.spec, mut settings, mut fields)?
         let base = profile_base(first, record.base, mut settings)?
+        auth_apply(record, base, mut settings)?
         target = "$base${op.path}"
         method = verb(op.method)
     } else {
@@ -53,15 +54,21 @@ fn run_request(opts: Options, external: bool) -> u8
     if opts.follow && (opts.stream || !((method ?? fallback) is .Get | .Head) || !body.is_empty()) {
         fail Problem { message: "Use --follow with a non-streaming GET or HEAD without a body" }
     }
+    if client_identity(settings) && !url_for(target)?.starts_with("https://") {
+        fail Problem { message: "Client certificates require HTTPS" }
+    }
     oauth(target, mut settings)?
     let req = request(method ?? fallback, target, settings, move body)?
+    plugin_before(mut req, settings)?
+    if !opts.silent && !opts.parts.is_empty() { print_request(req, opts.parts)? }
     if settings.stream { return stream_request(req, settings)? }
     let result = fetch_redirects(mut req, settings)?
     let resp = pages(req, settings, move result)?
+    if plugin_after(req, mut resp, settings)? { return 0 }
     let matched = verify_response(resp, opts.checks)?
     if !opts.silent {
         if formatter is .Some(plugin) { run_formatter(plugin, resp, opts.filter)? }
-        else { render(resp, opts.filter, opts.output, opts.include, opts.columns, opts.sort_by)? }
+        else { print_response(resp, opts)? }
     }
     if !matched { return 1 }
     status_code(resp.status, opts.ignore_status || opts.checks.any { c => c.path == "status" })

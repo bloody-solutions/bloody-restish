@@ -1,80 +1,60 @@
 namespace signer
 
-// GnuTLS owns the token session and calls the vendor's PKCS#11 driver.
-// Only a certificate and the result of a signature operation leave the device.
+// PKCS#11 v2.40 CK_FUNCTION_LIST on LP64 hosts. Word zero holds CK_VERSION
+// and alignment padding. Function slots follow the order in OASIS pkcs11f.h.
+struct Functions {
+    init: u64, finalise: u64, slots: u64, info: u64,
+    open: u64, close: u64, login: u64, logout: u64,
+    get: u64, find_init: u64, find: u64, find_end: u64,
+    sign_init: u64, sign: u64,
+}
+
+struct Session { api: Functions, id: u64 }
+
 @repr(C)
 @derive(Copy)
-struct Datum { data: u64, size: u32 }
+struct Attribute { kind: u64, value: u64, len: u64 }
+
+@repr(C)
+@derive(Copy)
+struct Mechanism { kind: u64, params: u64 = 0, len: u64 = 0 }
 
 extern service Token {
-    fn init(flags: u32, config: u64) -> i32 = "gnutls_pkcs11_init";
-    fn provider(path: std.ffi.CStr, params: u64) -> i32 = "gnutls_pkcs11_add_provider";
-    fn close() = "gnutls_pkcs11_deinit";
-    fn new_cert(mut cert: u64) -> i32 = "gnutls_x509_crt_init";
-    fn import_cert(cert: u64, url: std.ffi.CStr, flags: u32) -> i32 = "gnutls_x509_crt_import_url";
-    fn export_cert(cert: u64, fmt: i32, @ptr mut out: [u8], mut size: u64) -> i32 = "gnutls_x509_crt_export";
-    fn drop_cert(cert: u64) = "gnutls_x509_crt_deinit";
-    fn new_key(mut key: u64) -> i32 = "gnutls_privkey_init";
-    fn import_key(key: u64, url: std.ffi.CStr, flags: u32) -> i32 = "gnutls_privkey_import_url";
-    fn algorithm(key: u64, bits: u64) -> i32 = "gnutls_privkey_get_pk_algorithm";
-    fn sign(key: u64, algo: i32, flags: u32, input: Datum, mut output: Datum) -> i32 = "gnutls_privkey_sign_hash2";
-    fn drop_key(key: u64) = "gnutls_privkey_deinit";
+    fn load(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn symbol(module: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn unload(module: u64) -> i32 = "dlclose";
     fn alloc(size: u64) -> u64 = "malloc";
-    fn copy_in(addr: u64, data: [u8]) -> u64 = "memcpy";
     fn copy_out(@ptr mut out: [u8], addr: u64, size: u64) -> u64 = "memcpy";
     fn free(addr: u64) = "free";
+
+    @indirect fn functions(fp: u64, mut table: u64) -> u64;
+    @indirect fn lifecycle(fp: u64, reserved: u64) -> u64;
+    @indirect fn slots(fp: u64, present: u8, @ptr mut slots: [u64], mut count: u64) -> u64;
+    @indirect fn info(fp: u64, slot: u64, @ptr mut info: [u8]) -> u64;
+    @indirect fn open(fp: u64, slot: u64, flags: u64, app: u64, notify: u64, mut session: u64) -> u64;
+    @indirect fn session(fp: u64, session: u64) -> u64;
+    @indirect fn login(fp: u64, session: u64, kind: u64, pin: [u8]) -> u64;
+    @indirect fn get(fp: u64, session: u64, handle: u64, mut attr: Attribute, count: u64) -> u64;
+    @indirect fn find_init(fp: u64, session: u64, attr: Attribute, count: u64) -> u64;
+    @indirect fn find(fp: u64, session: u64, @ptr mut out: [u64], max: u64, mut count: u64) -> u64;
+    @indirect fn sign_init(fp: u64, session: u64, mechanism: Mechanism, key: u64) -> u64;
+    @indirect fn sign(fp: u64, session: u64, data: [u8], @ptr mut out: [u8], mut size: u64) -> u64;
 }
 
-fn certificate(uri: str) -> Vec<u8> needs { Token, std.mem.Arena } fails { Problem } {
-    let bad = Problem { message: "Failed to load the selected certificate" }
-    let crt: u64 = 0
-    if Token.new_cert(mut crt) < 0 { fail bad }
-    defer Token.drop_cert(crt)
-    if Token.import_cert(crt, cstring(uri)?, 0) < 0 { fail bad }
-    let size: u64 = 65536
-    let out: Vec<u8> = Vec.filled(size, 0)
-    if Token.export_cert(crt, 0, mut out.items.slice_mut(0, size), mut size) < 0 || size == 0 || size > out.len() {
-        fail bad
+fn driver(module: u64) -> Functions needs { Token, std.Unsafe } fails { Problem } {
+    let bad = Problem { message: "Invalid PKCS#11 provider or missing function" }
+    let fp = Token.symbol(module, c"C_GetFunctionList")
+    let table: u64 = 0
+    if fp == 0 || Token.functions(fp, mut table) != 0 || table == 0 || table % 8 != 0 { fail bad }
+    if !(std.ffi.Ptr.from_raw<u8>(table).read() is 2 | 3) { fail bad }
+    let p = std.ffi.Ptr.from_raw<u64>(table)
+    for i in [1u64, 2, 5, 7, 13, 14, 19, 20, 25, 27, 28, 29, 43, 44] {
+        if p.read_at(i) == 0 { fail bad }
     }
-    out.slice(0, size)
-}
-
-// Go crypto.Hash IDs 5, 6 and 7 denote SHA-256, SHA-384 and SHA-512.
-// The return values are GnuTLS' gnutls_sign_algorithm_t constants.
-fn algorithm(key_type: i32, hash: i64, size: u64, padding: str, salt: i64) -> i32 fails { Problem } {
-    let bad = Problem { message: "Unsupported digest, key type or padding" }
-    let index: i32 = if hash == 5 && size == 32 { 0 }
-        else if hash == 6 && size == 48 { 1 }
-        else if hash == 7 && size == 64 { 2 }
-        else { fail bad }
-    if key_type == 4 && padding.is_empty() { return 14 + index }
-    if key_type == 1 && (padding == "" || padding == "pkcs1v15") { return 6 + index }
-    if key_type == 1 && padding == "pss" && (salt == -1 || salt == size.to_i64()) { return 40 + index }
-    fail bad
-}
-
-fn signature(key: u64, msg: cbor.Value) -> Vec<u8> needs { Token, std.mem.Arena } fails { Problem } {
-    let bad = Problem { message: "Token signing failed" }
-    let .Some(.Bytes { v: digest }) = msg.get_text("digest") else { fail bad }
-    let hash = (msg.get_text("hash") ?? .Null).as_i64() ?? 0
-    let salt = (msg.get_text("salt_length") ?? .Null).as_i64() ?? -1
-    let algo = algorithm(Token.algorithm(key, 0), hash, digest.len(), field(msg, "padding"), salt)?
-    let addr = Token.alloc(digest.len())
-    if addr == 0 { fail bad }
-    defer Token.free(addr)
-    let _ = Token.copy_in(addr, digest)
-    let input = Datum { data: addr, size: digest.len().to_u32() }
-    let out = Datum { data: 0, size: 0 }
-    if Token.sign(key, algo, 0, input, mut out) < 0 || out.data == 0 { fail bad }
-    // GnuTLS uses the default system allocator in this standalone process.
-    defer Token.free(out.data)
-    let n = out.size.to_u64()
-    if n == 0 || n > 16384 { fail bad }
-    let bytes: Vec<u8> = Vec.filled(n, 0)
-    let _ = Token.copy_out(mut bytes.items.slice_mut(0, n), out.data, n)
-    bytes
-}
-
-fn cstring(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Problem } {
-    std.ffi.CStr.from_str(s) catch { _ => fail Problem { message: "Invalid module or URI" } }
+    Functions {
+        init: p.read_at(1), finalise: p.read_at(2), slots: p.read_at(5), info: p.read_at(7),
+        open: p.read_at(13), close: p.read_at(14), login: p.read_at(19), logout: p.read_at(20),
+        get: p.read_at(25), find_init: p.read_at(27), find: p.read_at(28), find_end: p.read_at(29),
+        sign_init: p.read_at(43), sign: p.read_at(44),
+    }
 }

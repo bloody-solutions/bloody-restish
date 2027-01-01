@@ -1,0 +1,91 @@
+namespace bloody_restish
+
+// The client accepts public driver settings only. Let the signer obtain the
+// PIN from its own environment or terminal, never from a CLI argument.
+priv fn token_init(params: Vec<str>) -> Vec<u8> fails { tls.BadSignature } {
+    let bad = tls.BadSignature {}
+    let seen: Set<str> = Set.new()
+    let e = cbor.Encoder.new()
+    e.map(2)
+    e.text("type"); e.text("init")
+    e.text("params"); e.map(params.len())
+    for param in params {
+        let pair = param.split_once("=") catch { NotFound {} => fail bad }
+        let name = pair.before.trim()
+        let key = std.text.ascii_lower_str(name)
+        if name.is_empty() || key == "pin" || !seen.insert(key) { fail bad }
+        e.text(name); e.text(pair.after)
+    }
+    let wire = e.finish()
+    if wire.len() > 65536 { fail bad }
+    wire
+}
+
+// RFC 8446 section 4.4.3. Hash the CertificateVerify input with the
+// negotiated signature algorithm, which can differ from the suite hash.
+priv fn token_sign(scheme: tls.SigScheme, data: [u8]) -> Vec<u8> fails { tls.BadSignature } {
+    let alg = scheme.alg()
+    let hash = match alg {
+        .Ecdsa { hash } => hash,
+        .RsaPss { hash } => hash,
+        _ => fail tls.BadSignature {},
+    }
+    let id: u64 = match hash { .Sha256 => 5, .Sha384 => 6, .Sha512 => 7 }
+    let n: u64 = hash.len()
+    let digest: [u8; 64] = [0; 64]
+    tls.hash_into(hash, data, mut digest[0..n])
+    let e = cbor.Encoder.new()
+    let pss = alg is .RsaPss { .. }
+    e.map(if pss { 5 } else { 3 })
+    e.text("type"); e.text("sign")
+    e.text("digest"); e.bytes(digest[0..n])
+    e.text("hash"); e.u64(id)
+    if pss {
+        e.text("padding"); e.text("pss")
+        e.text("salt_length"); e.u64(n)
+    }
+    e.finish()
+}
+
+priv fn token_bytes(msg: cbor.Value, name: str, limit: u64) -> Vec<u8> fails { tls.BadSignature } {
+    let bad = tls.BadSignature {}
+    if msg.get_text("error") is .Some(err) && err != (.Text { v: "" }) { fail bad }
+    let .Some(.Bytes { v }) = msg.get_text(name) else { fail bad }
+    if v.is_empty() || v.len() > limit { fail bad }
+    v
+}
+
+priv fn token_exchange(mut child: std.sys.PipeChild, init: [u8], transcript: tls.Sha2, offered: [u16])
+    -> Vec<u8> needs { std.sys.Process } fails { Problem, std.sys.IoError, tls.BadSignature } {
+    let bad = tls.BadSignature {}
+    let reader = command_reader()
+    child.write_all(init)?
+    let ready = command_read(mut reader, mut child)?
+    if plugin_field(ready, "type") != "ready" { fail bad }
+    let chain: Vec<Vec<u8>> = [token_bytes(ready, "certificate", 65536)?]
+    let ch = tls.challenge(transcript, offered, chain)?
+    child.write_all(token_sign(ch.scheme, ch.data)?)?
+    let reply = command_read(mut reader, mut child)?
+    let signature = token_bytes(reply, "signature", 2048)?
+    let stop = cbor.Encoder.new()
+    stop.map(1); stop.text("type"); stop.text("shutdown")
+    child.write_all(stop.finish())?
+    ch.finish(signature)?
+}
+
+fn token_proof(path: str, params: Vec<str>, transcript: tls.Sha2, offered: [u16]) -> Vec<u8>
+    needs { std.sys.Process } fails { tls.BadSignature } {
+    let bad = tls.BadSignature {}
+    if !std.path.is_abs(path) { fail bad }
+    let init = token_init(params)?
+    let cmd = std.sys.command(path)
+    std.sys.timeout(mut cmd, 120_000_000_000)
+    cmd.stderr = .Inherit
+    let child = std.sys.spawn_stdin(cmd) catch { _ => fail bad }
+    let proof = token_exchange(mut child, init, transcript, offered) catch {
+        _ => { child.abort(); fail bad }
+    }
+    let exit = child.close_exit() catch { _ => fail bad }
+    if exit != (.Code { code: 0 }) { fail bad }
+    proof
+}

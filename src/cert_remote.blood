@@ -1,0 +1,89 @@
+namespace bloody_restish
+
+// No HTTP request is sent. The same deadline covers all dials and TLS I/O.
+priv fn cert_budget(deadline: u64) -> u64 needs { std.sys.Clock } fails { Problem } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail Problem { message: "TLS handshake timed out" } }
+    deadline - now
+}
+
+priv fn cert_wait(fd: std.os.Fd, deadline: u64, writing: bool)
+    needs { std.sys.Clock, std.sys.Poll } fails { Problem, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let watch = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, watch)?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poll, mut events, .Some(cert_budget(deadline)?))? == 0 {
+        fail Problem { message: "TLS handshake timed out" }
+    }
+}
+
+priv fn cert_connect(url: http.Url, deadline: u64) -> std.os.Fd
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock } fails { Problem } {
+    let hosts = provide { http.DnsLookup } {
+        http.HostLookup.resolve(url.host) catch { _ => fail Problem { message: "DNS lookup failed" } }
+    }
+    for host in hosts {
+        let .Ok(addr) = try std.sys.SocketAddr.parse_ip(host, url.port) else { continue }
+        let left = cert_budget(deadline)?
+        let time = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let .Ok(fd) = try std.sys.Net.connect(addr, .Some(time)) else { continue }
+        return fd
+    }
+    fail Problem { message: "Cannot connect to TLS server" }
+}
+
+priv fn cert_exchange(fd: std.os.Fd, conn: tls.Conn, deadline: u64) -> tls.PeerInfo
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { Problem, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let rx: Vec<u8> = []
+    loop {
+        let tx: Vec<u8> = []
+        let state = tls.Tls.step(conn, mut rx, mut tx) catch {
+            _ => fail Problem { message: "TLS handshake or certificate validation failed" }
+        }
+        let send = std.bytes.Bytes.from_vec(move tx)
+        let at: u64 = 0
+        while at < send.len() {
+            cert_wait(fd, deadline, true)?
+            let n = std.sys.Net.send_from(fd, send, at)?
+            if n == 0 { fail Problem { message: "TLS connection closed while writing" } }
+            at += n
+        }
+        if state is .Established { peer } { return peer.clone() }
+        if !(state is .NeedMore) { fail Problem { message: "Expected a client TLS handshake" } }
+        let data = std.bytes.Bytes.from_vec(move rx)
+        cert_wait(fd, deadline, false)?
+        if std.sys.Net.recv_upto(fd, mut data, 16384)? == 0 {
+            fail Problem { message: "Server closed during TLS handshake" }
+        }
+        rx = data.into_vec()
+        if rx.len() > 2 * 1024 * 1024 { fail Problem { message: "TLS handshake too large" } }
+    }
+}
+
+priv fn cert_remote(url: http.Url, timeout_ms: u64) -> tls.PeerInfo
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, tls.Tls }
+    fails { Problem, std.sys.IoError } {
+    let name = tls.ServerName.parse(url.host) catch { _ => fail Problem { message: "Invalid TLS host" } }
+    let roots = tls.TrustStore.system() catch { _ => fail Problem { message: "Cannot load TLS trust anchors" } }
+    let client = tls.Client.from_config(tls.ClientConfig { server_name: name, roots, alpn: ["h2", "http/1.1"] })
+    defer client.close()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let fd = cert_connect(url, deadline)?
+    defer std.sys.Net.close_quiet(move fd)
+    let bad = Problem { message: "Unable to initialise TLS" }
+    let random = std.sys.Random.bytes(32) catch { _ => fail bad }
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    if random.len() != 32 { fail bad }
+    let seed = tls.array32(random)
+    defer std.mem.volatile_zero(mut seed)
+    let conn = client.open(seed, std.sys.Clock.wall()) catch { _ => fail bad }
+    let peer = cert_exchange(fd, conn, deadline) catch {
+        err => { tls.Tls.close(move conn); fail err }
+    }
+    let bye: Vec<u8> = []
+    if tls.Tls.close_notify(move conn, mut bye) { std.sys.Net.send(fd, bye) catch { std.sys.IoError { .. } => return peer } }
+    peer
+}

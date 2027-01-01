@@ -1,0 +1,48 @@
+namespace bloody_restish
+
+fn auth_command(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { Problem, std.sys.IoError } {
+    let usage = Problem { message: "Use api auth inspect NAME, add NAME SCHEME --token-env ENV or remove NAME SCHEME" }
+    let words = opts.words
+    if words.len() < 4 || words.len() > 5 { fail usage }
+    let api = load_api(words[3])?
+    let path = auth_path(words[3])?
+    let records = auth_read(path)?
+    let profile = opts.profile
+    if !profile.is_empty() && !valid_name(profile) { fail Problem { message: "Invalid profile" } }
+    let prefix = "$profile/"
+    if words[2] == "inspect" && words.len() == 4 {
+        let bindings: Vec<str> = []
+        for key in records.keys_view() {
+            if key.starts_with(prefix) { bindings.push(key.clone()) }
+        }
+        bindings.sort()
+        for key in bindings {
+            let .Some(b) = records.lookup(key) else { continue }
+            let ready = if std.sys.Env.var_non_empty(b.env).is_some() { "set" } else { "missing" }
+            let line = "${key[prefix.len()..key.len()]}  ${b.header}  ${b.env}  $ready"
+            std.sys.Stdio.write_out("${std.text.escape_term_hazards(line)}\n")?
+        }
+        return 0
+    }
+    if words.len() != 5 { fail usage }
+    let id = words[4]
+    let key = "$prefix$id"
+    if words[2] == "add" {
+        let base = api.base.clone()
+        if !profile.is_empty() {
+            let profiles = read_profiles(profiles_path(words[3])?)?
+            let .Some(p) = profiles.lookup(profile) else { fail Problem { message: "Unknown profile" } }
+            base = base_url(p.base)?
+        }
+        records.insert(key, auth_scheme(api, id, base, opts.token_env)?)
+    } else if words[2] == "remove" {
+        if !records.contains(key) { fail Problem { message: "Unknown binding" } }
+        let _ = records.remove(key)
+    } else { fail usage }
+    let data = std.json.encode(records)
+    if data.len() > 65_536 { fail Problem { message: "Auth bindings exceed 64 KiB" } }
+    std.sys.Fs.make_dir_all(std.path.join(directory()?, "auth"))?
+    std.sys.Fs.write_atomic(path, data)?
+    0
+}

@@ -1,0 +1,90 @@
+namespace bloody_restish
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PluginCommand { name: str, summary: str = "", passthrough: bool = false }
+
+priv fn plugin_names() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let dir = plugin_directory()?
+    let names: Vec<str> = []
+    if !std.sys.Fs.exists(dir)? { return names }
+    for entry in std.sys.Fs.list(dir)? {
+        if !entry.name.ends_with(".json") { continue }
+        let name = entry.name[0..entry.name.len()-5]
+        if plugin_name(name) { names.push(name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+priv fn read_plugin(name: str) -> Formatter needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(plugin_file(name)?, 1_048_576)?
+    std.json.decode_bytes<Formatter>(data) catch {
+        _ => fail Problem { message: "Invalid plugin registration '$name'" }
+    }
+}
+
+priv fn verified_plugin(name: str, hook: str) -> Formatter
+    needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let record = read_plugin(name)?
+    if !record.hooks.contains(hook) { fail Problem { message: "Plugin '$name' does not support '$hook'" } }
+    if fingerprint(record.path)? != record.digest {
+        fail Problem { message: "Plugin changed. Check it before reinstalling" }
+    }
+    record
+}
+
+fn plugin_path(name: str, hook: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    verified_plugin(name, hook)?.path.clone()
+}
+
+priv fn plugin_commands(raw: [u8]) -> Vec<PluginCommand> fails { Problem } {
+    let bad = Problem { message: "Invalid command declaration" }
+    let m = cbor.decode_with(raw, cbor.Options { max_depth: 8, max_items: 16384, reject_duplicate_keys: true }) catch { _ => fail bad }
+    if m.get_text("protocol_version") is .Some(version) {
+        let .Unsigned { v } = version else { fail bad }
+        if v > 1 { fail Problem { message: "Unsupported command protocol version" } }
+    }
+    let .Some(.Array { items }) = m.get_text("commands") else { fail bad }
+    let out: Vec<PluginCommand> = []
+    let names: Set<str> = Set.new()
+    for item in items {
+        let name = plugin_field(item, "name")
+        if !valid_name(name) || name.contains("_") || !names.insert(name.clone()) {
+            fail Problem { message: "Invalid, reserved or duplicate command name '$name'" }
+        }
+        let passthrough = item.get_text("passthrough_stdio") == .Some(.Bool { v: true })
+        out.push(PluginCommand { name, summary: plugin_field(item, "short"), passthrough })
+    }
+    out
+}
+
+priv fn register_plugin(m: cbor.Value, path: str, digest: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let name = plugin_field(m, "name")
+    let file = plugin_file(name)?
+    let bad = Problem { message: "Expected a supported plugin hook" }
+    let .Some(.Array { items }) = m.get_text("hooks") else { fail bad }
+    let entry = Formatter { path: path.clone(), digest: digest.clone(), formats: [], hooks: [], policy: hook_policy(m)? }
+    for item in items {
+        let .Text { v: hook } = item else { fail bad }
+        if hook is "command" | "formatter" | "loader" | "tls-signer" | "auth" | "request-middleware" | "response-middleware" {
+            if !entry.hooks.contains(hook) { entry.hooks.push(hook.clone()) }
+        }
+    }
+    if entry.hooks.is_empty() { fail bad }
+    if entry.hooks.contains("formatter") { entry.formats = formatter_info(m)?.1.clone() }
+    if entry.hooks.contains("command") {
+        entry.commands = plugin_commands(run_plugin(path, "--rsh-plugin-commands", [])?)?
+        for cmd in entry.commands {
+            if std.sys.Fs.exists(file_for(cmd.name)?)? || !command_owner(cmd.name, name)?.is_empty() {
+                fail Problem { message: "Command '${cmd.name}' is already registered" }
+            }
+        }
+    }
+    let data = std.json.encode(entry)
+    if data.len() > 1_048_576 { fail Problem { message: "Registration exceeds 1 MiB" } }
+    std.sys.Fs.make_dir_all(plugin_directory()?)?
+    std.sys.Fs.write_atomic(file, data)?
+    std.sys.Stdio.write_out("Registered $name for ${std.text.join(entry.hooks, ", ")}\n")?
+}

@@ -1,0 +1,67 @@
+namespace bloody_restish
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HookPolicy {
+    secrets: bool = false,
+    final_body: bool = false,
+    auth_apis: Vec<str> = [],
+    timeouts: Map<str, u64> = Map.new(),
+}
+
+priv fn hook_policy(m: cbor.Value) -> HookPolicy fails { Problem } {
+    let bad = Problem { message: "Invalid plugin hook policy" }
+    let policy = HookPolicy {}
+    if m.get_text("needs_auth_secrets") is .Some(field) {
+        let .Bool { v } = field else { fail bad }
+        policy.secrets = v
+    }
+    if m.get_text("required_features") is .Some(.Array { items }) {
+        policy.final_body = items.contains(.Text { v: "request.final_body" })
+    }
+    if m.get_text("auth_api_names") is .Some(field) {
+        let .Array { items } = field else { fail bad }
+        for item in items {
+            let .Text { v } = item else { fail bad }
+            if !valid_name(v) { fail bad }
+            policy.auth_apis.push(v.clone())
+        }
+    }
+    if m.get_text("hook_timeouts") is .Some(field) {
+        let .Map { entries } = field else { fail bad }
+        for pair in entries {
+            let .Text { v: name } = pair.key else { fail bad }
+            let .Unsigned { v } = pair.value else { fail bad }
+            if v > 0 { policy.timeouts.insert(name.clone(), std.num.min(v, 300_000_000_000)) }
+        }
+    }
+    policy
+}
+
+priv fn hook_timeout(entry: Formatter, hook: str) -> u64 {
+    entry.policy.timeouts.get(hook) ?? (if hook == "auth" { 300_000_000_000 } else { 30_000_000_000 })
+}
+
+priv fn auth_fields(mut e: cbor.Encoder, opts: Options, policy: HookPolicy)
+    needs { std.sys.Env } fails { Problem } {
+    let name = if !opts.words.is_empty() && valid_name(opts.words[0]) { opts.words[0].clone() } else { "" }
+    if !policy.auth_apis.is_empty() && !policy.auth_apis.contains(name) {
+        fail Problem { message: "This auth plugin cannot authenticate the selected API" }
+    }
+    e.text("api"); e.text(name)
+    e.text("profile"); e.text(if opts.profile.is_empty() { "default" } else { opts.profile })
+    e.text("params"); e.map(opts.auth_env.len())
+    if !policy.secrets && !opts.auth_env.is_empty() {
+        fail Problem { message: "Auth parameters require a plugin declaring needs_auth_secrets" }
+    }
+    let seen: Set<str> = Set.new()
+    for arg in opts.auth_env {
+        let bad = Problem { message: "Use --auth-param-env KEY=ENV with distinct keys" }
+        let pair = arg.split_once("=") catch { _ => fail bad }
+        let key = pair.before
+        if key.is_empty() || pair.after.is_empty() || !seen.insert(key.clone()) { fail bad }
+        check_profile("https://", pair.after)?
+        let .Some(value) = std.sys.Env.var_non_empty(pair.after) else { fail Problem { message: "Missing auth parameter" } }
+        e.text(key); e.text(value)
+    }
+}

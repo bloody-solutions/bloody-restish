@@ -1,0 +1,7 @@
+namespace bloody_restish
+
+// Bare blood build uses the unmodified upstream transport. Make builds
+// the full client with the pinned TLS extension in native/client_tls.blood.
+fn resolve_identity(mut opts: Options) fails { Problem } {
+    if client_identity(opts) { fail Problem { message: "Run make to build with client certificate support" } }
+}

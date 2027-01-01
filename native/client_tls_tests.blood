@@ -1,0 +1,53 @@
+namespace bloody_restish
+
+// Deterministic fixtures issued in memory for these tests only.
+priv const WINDOW: tls.CertValidity = tls.CertValidity {
+    not_before: std.time.Timestamp { ns: 1800000000000000000 },
+    not_after: std.time.Timestamp { ns: 1800003600000000000 },
+}
+priv const ROOT_KEY: [u8; 32] = [1; 32]
+priv const TEST_KEY: [u8; 32] = [2; 32]
+
+priv fn fixture_ca() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "test issuer", key: ROOT_KEY, serial: [1; 16], validity: WINDOW,
+    })?
+}
+
+test "client CertificateVerify covers the chain and the handshake transcript" {
+    let ca = fixture_ca()?
+    let leaf = tls.cert_client_leaf_p256("spiffe://test/client", WINDOW, ca, ROOT_KEY, TEST_KEY, [2; 16])?
+    let chain: Vec<Vec<u8>> = [leaf.clone(), ca.clone()]
+    let h = tls.Sha2.new(.Sha384)
+    defer h.wipe()
+    h.update("synthetic handshake")
+    let schemes: [u16; 3] = [0xffff, 0x0804, 0x0403]
+    let ch = tls.challenge(h, schemes, chain)?
+    assert ch.scheme == .EcdsaP256Sha256
+    assert ch.data.len() == 146
+    let key = tls.ServerKey.from_pem(tls.p256_pkcs8_pem(TEST_KEY)?)?
+    defer key.wipe()
+    let sig = key.sign_scheme(ch.scheme, ch.data, [3; 32])?
+    let proof = ch.finish(sig)?
+    assert proof[0] == 11 && proof[4] == 0
+    assert proof[8 + leaf.len() + ca.len() + 10] == 15
+    let shorter = tls.challenge(h, schemes, [leaf.clone()])?
+    assert (try shorter.finish(sig)).is_err()
+    h.update("another handshake")
+    let changed = tls.challenge(h, schemes, chain)?
+    assert (try changed.finish(sig)).is_err()
+}
+
+test "reject the wrong purpose, missing identity and incompatible signature schemes" {
+    let ca = fixture_ca()?
+    let server = tls.cert_leaf_p256("example.test", WINDOW, ca, ROOT_KEY, TEST_KEY, [2; 16])?
+    let client = tls.cert_client_leaf_p256("spiffe://test/client", WINDOW, ca, ROOT_KEY, TEST_KEY, [3; 16])?
+    let h = tls.Sha2.new(.Sha256)
+    defer h.wipe()
+    let offers: [u16; 1] = [0x0403]
+    let rsa: [u16; 1] = [0x0804]
+    assert (try tls.challenge(h, offers, [])).is_err()
+    assert (try tls.challenge(h, offers, [ca.clone()])).is_err()
+    assert (try tls.challenge(h, offers, [server.clone()])).is_err()
+    assert (try tls.challenge(h, rsa, [client.clone()])).is_err()
+}

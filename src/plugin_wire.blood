@@ -1,0 +1,72 @@
+namespace bloody_restish
+
+priv fn plugin_field(msg: cbor.Value, key: str) -> str {
+    if msg.get_text(key) is .Some(.Text { v }) { return v.clone() }
+    ""
+}
+
+priv fn command_init(words: Vec<str>) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.map(3)
+    e.text("type"); e.text("init")
+    e.text("command"); e.text(words[0])
+    e.text("args"); e.array(words.len()-1)
+    for i in 1..words.len() { e.text(words[i]) }
+    e.finish()
+}
+
+priv fn plugin_reply(kind: str, id: str, fields: u64) -> cbor.Encoder {
+    let e = cbor.Encoder.new()
+    e.map(fields + 2)
+    e.text("type"); e.text("$kind-response")
+    e.text("request_id"); e.text(id)
+    e
+}
+
+priv fn plugin_failure(kind: str, id: str, reason: str) -> Vec<u8> {
+    let e = plugin_reply(kind, id, 1)
+    e.text("error"); e.text(reason)
+    e.finish()
+}
+
+// The child owns one stdout stream of self-delimiting CBOR documents.
+// Keep complete trailing documents for subsequent reads, even when split
+// inside a UTF-8 string or the argument of a length prefix.
+priv struct CommandReader {
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    consumed: u64 = 0,
+    scanner: cbor.StreamDecoder,
+}
+
+priv fn command_reader() -> CommandReader {
+    let scanner = cbor.StreamDecoder.with_options(cbor.Options {
+        max_depth: 64, allow_trailing: true, max_items: std.u64.MAX, max_bytes: std.u64.MAX,
+    })
+    CommandReader { scanner: move scanner }
+}
+
+priv fn command_item(mut reader: CommandReader) -> Option<cbor.Value> fails { Problem } {
+    let bad = Problem { message: "Invalid plugin message" }
+    while (reader.scanner.next() catch { _ => fail bad }) is .Event { .. } {
+        if reader.scanner.depth() != 0 { continue }
+        let end = reader.scanner.offset() - reader.consumed
+        let msg = cbor.decode_with(reader.pending.view_range(0, end), cbor_limits()) catch { _ => fail bad }
+        reader.pending.consume(end)
+        reader.consumed += end
+        return .Some(move msg)
+    }
+    if reader.pending.len() > 16 * 1024 * 1024 { fail Problem { message: "Plugin message exceeds 16 MiB" } }
+    .None
+}
+
+priv fn command_read(mut reader: CommandReader, mut child: std.sys.PipeChild) -> cbor.Value
+    needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    loop {
+        if command_item(mut reader)? is .Some(msg) { return msg }
+        let before = reader.pending.len()
+        if child.read_some(mut reader.pending)? == 0 { fail Problem { message: "Command closed before done" } }
+        reader.scanner.push(reader.pending.view_range(before, reader.pending.len())) catch {
+            _ => fail Problem { message: "Invalid plugin message" }
+        }
+    }
+}

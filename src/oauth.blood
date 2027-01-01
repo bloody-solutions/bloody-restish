@@ -35,14 +35,16 @@ priv fn oauth_post(url: str, move form: str, timeout: u64, basic: str = "") -> h
 }
 
 fn oauth(target: str, mut opts: Options)
-    needs { std.sys.Env, http.Client, std.sys.Stdio, std.sys.Clock } fails { Problem } {
+    needs { OAuthBrowser, std.sys.Env, http.Client, std.sys.Stdio, std.sys.Clock } fails { Problem } {
     let device = !opts.oauth_device.is_empty()
+    let pkce = !opts.oauth_authorize.is_empty()
     let confidential = !opts.oauth_secret.is_empty()
-    if !device && !confidential && opts.oauth_url.is_empty() && opts.oauth_id.is_empty() && opts.oauth_scope.is_empty() {
+    if !pkce && !device && !confidential && opts.oauth_url.is_empty() && opts.oauth_id.is_empty() && opts.oauth_scope.is_empty() {
         return
     }
-    if opts.oauth_url.is_empty() || opts.oauth_id.is_empty() || device == confidential {
-        fail Problem { message: "Use --oauth-token-url and --oauth-client-id-env with either --oauth-device-url or --oauth-client-secret-env" }
+    let invalid = if pkce { device || confidential } else { device == confidential }
+    if opts.oauth_url.is_empty() || opts.oauth_id.is_empty() || invalid {
+        fail Problem { message: "Use --oauth-token-url and --oauth-client-id-env with one of --oauth-authorize-url, --oauth-device-url or --oauth-client-secret-env" }
     }
     let endpoint = url_for(opts.oauth_url)?
     let resource = request(.Get, target, opts, .Empty)?
@@ -55,13 +57,15 @@ fn oauth(target: str, mut opts: Options)
 
     // RFC 6749 sections 2.3.1 and 4.4.2. Encode each component before joining.
     let id = oauth_field(endpoint, opts.oauth_id)?
-    let form = if device { "client_id=$id" } else { "grant_type=client_credentials" }
+    let form = if pkce || device { "client_id=$id" } else { "grant_type=client_credentials" }
     if !opts.oauth_scope.is_empty() {
         form.push("&scope=")
         std.url.encode_form(mut form, opts.oauth_scope)
     }
     // OAuth requests never inherit API headers, query options, cache or diagnostics.
-    let resp = if device {
+    let resp = if pkce {
+        pkce_grant(opts, endpoint, id, move form)?
+    } else if device {
         device_grant(opts, endpoint, id, move form)?
     } else {
         let secret = oauth_field(endpoint, opts.oauth_secret)?

@@ -22,7 +22,7 @@ priv fn config_path(opts: Options) -> str needs { std.sys.Env, std.sys.Fs } fail
 }
 
 priv fn from_defaults(d: Defaults) -> Options fails { Problem } {
-    if !(d.output is "auto" | "raw" | "json" | "yaml" | "gron" | "cbor" | "table" | "csv" | "ndjson" | "lines") {
+    if !(d.output is "auto" | "raw" | "json" | "yaml" | "image" | "toon" | "gron" | "cbor" | "table" | "csv" | "ndjson" | "lines") {
         fail Problem { message: "Choose a built-in output format" }
     }
     if d.retry > 5 || d.max_body_size > 512 { fail Problem { message: "Invalid retry count or body size" } }

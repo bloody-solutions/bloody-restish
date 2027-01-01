@@ -7,7 +7,7 @@ priv fn oauth_fixture() -> Options needs { std.sys.Env.TestControl } {
 }
 
 test "OAuth form encodes Basic components separately and isolates API settings" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    provide { OAuthBrowser.Disabled, http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
         let opts = oauth_fixture()
         opts.oauth_scope = "orders:read inventory+read"
         opts.headers.push("X-Private: value")
@@ -32,7 +32,7 @@ test "OAuth form encodes Basic components separately and isolates API settings" 
 }
 
 test "OAuth validates configuration and both HTTPS URLs before contacting the token endpoint" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    provide { OAuthBrowser.Disabled, http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
         let plain = Options {}
         oauth("http://local.test", mut plain)?
         let opts = oauth_fixture()
@@ -55,7 +55,7 @@ test "OAuth validates configuration and both HTTPS URLs before contacting the to
 }
 
 test "OAuth rejects malformed tokens and endpoint failures without disclosing response content" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    provide { OAuthBrowser.Disabled, http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
         let opts = oauth_fixture()
         for body in [
             r#"{"access_token":"secret\r\nX: y","token_type":"Bearer"}"#,

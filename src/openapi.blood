@@ -37,7 +37,7 @@ priv fn safe_path(path: str) -> bool {
     true
 }
 
-priv fn catalogue(spec: str) -> Map<str, Operation> fails { Problem } {
+priv fn catalogue(spec: str) -> OpenApiCommands fails { Problem } {
     let doc = std.json.Doc.parse(spec) catch {
         std.json.Bad { .. } => fail Problem { message: "Expected an OpenAPI JSON document" }
     }
@@ -47,7 +47,7 @@ priv fn catalogue(spec: str) -> Map<str, Operation> fails { Problem } {
     if !(version.as_str() ?? "").starts_with("3.") { fail invalid }
     let .Some(paths) = root.get("paths") else { fail invalid }
     if !paths.is_object() { fail invalid }
-    let commands: Map<str, Operation> = Map.new()
+    let commands = OpenApiCommands {}
     let entries = paths.fields()
     while entries.next(paths) is .Some(entry) {
         let path = entry.key_str()
@@ -57,17 +57,16 @@ priv fn catalogue(spec: str) -> Map<str, Operation> fails { Problem } {
         while methods.next(entry.value) is .Some(field) {
             let verb = field.key_str()
             if !(verb is "get" | "post" | "put" | "patch" | "delete" | "head" | "options") { continue }
-            let .Some(id) = field.value.get("operationId") else { continue }
-            let name = command_name(id.as_str() ?? "")
-            if name.is_empty() { continue }
-            if commands.contains(name) { fail Problem { message: "Ambiguous OpenAPI command '$name'" } }
-            if doc_flag(field.value, "x-cli-ignore") { continue }
+            if !field.value.is_object() || doc_flag(field.value, "x-cli-ignore") { continue }
+            let name = openapi_name(field.value, verb, path)
+            if commands.primary.contains(name) { fail Problem { message: "Ambiguous OpenAPI command '$name'" } }
+            commands.add_aliases(field.value, name)
             let op = Operation { method: std.text.ascii_upper_str(verb), path: path.clone() }
             op.collect_query(entry.value)
             op.collect_query(field.value)
-            commands.insert(move name, move op)
+            commands.primary.insert(move name, move op)
         }
     }
-    if commands.is_empty() { fail Problem { message: "No supported operations with an operationId" } }
+    if commands.primary.is_empty() { fail Problem { message: "No supported OpenAPI operations" } }
     commands
 }

@@ -1,0 +1,80 @@
+namespace bloody_restish
+
+priv fn toon_limit(out: str) fails { Problem } {
+    if out.len() > 16_777_216 { fail Problem { message: "TOON output exceeds 16 MiB" } }
+}
+
+priv fn toon_order(obj: std.json.Value) -> Vec<u64> {
+    let order: Vec<u64> = []
+    if obj is .Object { keys, .. } {
+        for i in 0..keys.len() { order.push(i) }
+        order.sort_by { a, b => std.text.cmp(keys.get(a), keys.get(b)) }
+    }
+    order
+}
+
+// List items place the first object field on the same line as the dash.
+priv fn toon_object(obj: std.json.Value, pad: str, inline_first: bool, mut out: str) fails { Problem } {
+    let .Object { keys, values } = obj else { return }
+    let first = inline_first
+    for i in toon_order(obj) {
+        if first { first = false } else { out.push(pad) }
+        out.push(toon_key(keys.get(i)))
+        let v = values.get(i)
+        if v.is_object() {
+            out.push(":\n")
+            toon_object(v, "$pad  ", false, mut out)?
+        } else if v.is_array() && v.len() > 0 {
+            toon_array(v, pad, false, mut out)?
+        } else {
+            out.push(": ${toon_scalar(v)}\n")
+        }
+        toon_limit(out)?
+    }
+}
+
+priv fn toon_array(arr: std.json.Value, pad: str, nested: bool, mut out: str) fails { Problem } {
+    let .List { items } = arr else { return }
+    let count = items.len()
+    out.push("[$count]")
+    let simple = for i in 0..count {
+        let v = items.get(i)
+        if v.is_object() || v.is_array() { break false }
+    } else { true }
+    if simple {
+        out.push(":")
+        for i in 0..count {
+            out.push(if i == 0 { " " } else { "," })
+            out.push(toon_scalar(items.get(i)))
+            toon_limit(out)?
+        }
+        out.push("\n")
+        return
+    }
+    let child = "$pad  "
+    if !nested && toon_table(arr, child, mut out)? { return }
+    out.push(":\n")
+    for i in 0..count {
+        let v = items.get(i)
+        out.push("$child-")
+        if v.is_object() {
+            if v.len() == 0 { out.push("\n"); continue }
+            out.push(" ")
+            toon_object(v, "$child  ", true, mut out)?
+        } else if v.is_array() {
+            out.push(" ")
+            toon_array(v, child, true, mut out)?
+        } else { out.push(" ${toon_scalar(v)}\n") }
+        toon_limit(out)?
+    }
+}
+
+fn toon(v: std.json.Value) -> str fails { Problem } {
+    let out = ""
+    if v.is_object() { toon_object(v, "", false, mut out)? }
+    else if v.is_array() && v.len() > 0 { toon_array(v, "", false, mut out)? }
+    else { out.push("${toon_scalar(v)}\n") }
+    if out.is_empty() { out.push("\n") }
+    toon_limit(out)?
+    out
+}

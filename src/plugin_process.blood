@@ -8,6 +8,9 @@ priv struct Formatter {
     path: str,
     digest: str,
     formats: Vec<str>,
+    policy: HookPolicy = HookPolicy {},
+    hooks: Vec<str> = ["formatter"],
+    commands: Vec<PluginCommand> = [],
 }
 
 priv fn plugin_name(name: str) -> bool {
@@ -45,13 +48,13 @@ priv fn exchange(mut child: std.sys.PipeChild, data: [u8], limit: u64) -> Vec<u8
     bytes.into_vec()
 }
 
-priv fn run_plugin(path: str, manifest: bool, input: [u8]) -> Vec<u8>
+priv fn run_plugin(path: str, flag: str, input: [u8], timeout: u64 = 30_000_000_000) -> Vec<u8>
     needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let cmd = std.sys.command(path)
-    std.sys.timeout(mut cmd, 30_000_000_000)
-    if manifest { std.sys.arg(mut cmd, "--rsh-plugin-manifest") }
+    std.sys.timeout(mut cmd, timeout)
+    if !flag.is_empty() { std.sys.arg(mut cmd, flag) }
     let child = std.sys.spawn_stdin(cmd)?
-    let result = exchange(mut child, input, if manifest { 65536 } else { 16 * 1024 * 1024 }) catch {
+    let result = exchange(mut child, input, if !flag.is_empty() { 1_048_576 } else { 16 * 1024 * 1024 }) catch {
         err => { child.abort(); fail err }
     }
     let exit = child.close_exit()?
@@ -61,8 +64,18 @@ priv fn run_plugin(path: str, manifest: bool, input: [u8]) -> Vec<u8>
 
 priv fn decode_manifest(raw: [u8]) -> cbor.Value fails { Problem } {
     let bad = Problem { message: "Expected a Restish v2 CBOR manifest" }
-    let m = cbor.decode_with(raw, cbor.Options { max_depth: 12, max_items: 4096 }) catch { _ => fail bad }
-    if m.get_text("restish_api_version") != .Some(.Unsigned { v: 2 }) { fail bad }
+    let m = cbor.decode_with(raw, cbor.Options { max_depth: 12, max_items: 4096, reject_duplicate_keys: true }) catch { _ => fail bad }
+    let .Some(.Unsigned { v: version }) = m.get_text("restish_api_version") else { fail bad }
+    if version < 2 { fail bad }
+    if m.get_text("required_features") is .Some(features) {
+        let .Array { items } = features else { fail bad }
+        for item in items {
+            let .Text { v } = item else { fail bad }
+            if !(v is "manifest.required_features" | "loader.source_metadata" | "request.final_body") {
+                fail Problem { message: "Unsupported required plugin feature '$v'" }
+            }
+        }
+    }
     m
 }
 

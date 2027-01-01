@@ -1,0 +1,76 @@
+namespace bloody_restish
+
+// Path-level parameters are inherited. Operation-level entries replace them
+// by (in, name), so a path field and query field may share a name.
+priv fn plugin_params(mut params: Map<str, Vec<u8>>, node: std.json.DocNode) fails { Problem } {
+    let .Some(list) = node.get("parameters") else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(p) {
+        let name = doc_text(p, "name")
+        let location = doc_text(p, "in")
+        if name.is_empty() || !(location is "query" | "path" | "cookie" | "header") { continue }
+        let e = cbor.Encoder.new()
+        let schema = p.get("schema")
+        let details: u64 = if schema is .Some(s) && s.is_object() { 3 } else { 0 }
+        let has_explode = p.get("explode") is .Some(exp) && exp.is_bool()
+        e.map(6 + details + (if has_explode { 1 } else { 0 }))
+        e.text("name"); e.text(name)
+        e.text("in"); e.text(location)
+        e.text("required"); e.bool(location == "path" || doc_flag(p, "required"))
+        e.text("description"); e.text(doc_text(p, "description"))
+        e.text("style"); e.text(doc_text(p, "style"))
+        e.text("allow_reserved"); e.bool(doc_flag(p, "allowReserved"))
+        if has_explode { e.text("explode"); e.bool(doc_flag(p, "explode")) }
+        if schema is .Some(s) && s.is_object() {
+            e.text("type"); e.text(doc_text(s, "type"))
+            e.text("item_type"); e.text(if s.get("items") is .Some(sub) { doc_text(sub, "type") } else { "" })
+            e.text("schema"); e.raw(cbor_encode(s.to_value())?)
+        }
+        params.insert("$location:$name", e.finish())
+    }
+}
+
+priv fn plugin_body(mut e: cbor.Encoder, operation: std.json.DocNode) fails { Problem } {
+    let .Some(body) = operation.get("requestBody") else { return }
+    e.text("has_body"); e.bool(true)
+    e.text("body_required"); e.bool(doc_flag(body, "required"))
+    let mime = ""
+    if body.get("content") is .Some(content) {
+        let fields = content.fields()
+        while fields.next(content) is .Some(entry) {
+            if mime.is_empty() || entry.key_str() == "application/json" { mime = entry.key_str() }
+        }
+        if content.get(mime) is .Some(item) && item.get("schema") is .Some(s) && s.is_object() {
+            e.text("request_schema"); e.raw(cbor_encode(s.to_value())?)
+        } else { e.text("request_schema"); e.null() }
+    } else { e.text("request_schema"); e.null() }
+    e.text("request_media_type"); e.text(mime)
+}
+
+priv fn plugin_operations(mut e: cbor.Encoder, spec: str) fails { Problem } {
+    let invalid = Problem { message: "Invalid OpenAPI document for command" }
+    let doc = std.json.Doc.parse(spec) catch { _ => fail invalid }
+    let .Some(paths) = doc.root().get("paths") else { fail invalid }
+    let ops = catalogue(spec)?
+    e.text("operations"); e.array(ops.len())
+    for name in ops.keys_view() {
+        let .Some(op) = ops.lookup(name) else { fail invalid }
+        let .Some(path) = paths.get(op.path) else { fail invalid }
+        let .Some(node) = path.get(std.text.ascii_lower_str(op.method)) else { fail invalid }
+        let params: Map<str, Vec<u8>> = Map.new()
+        plugin_params(mut params, path)?
+        plugin_params(mut params, node)?
+        e.map(if node.get("requestBody").is_some() { 12 } else { 8 })
+        let id = doc_text(node, "operationId")
+        e.text("id"); e.text(if id.is_empty() { name } else { id })
+        e.text("method"); e.text(op.method)
+        e.text("path"); e.text(op.path)
+        e.text("summary"); e.text(doc_text(node, "summary"))
+        e.text("description"); e.text(doc_text(node, "description"))
+        e.text("deprecated"); e.bool(doc_flag(node, "deprecated"))
+        e.text("mcp_ignore"); e.bool(doc_flag(node, "x-mcp-ignore"))
+        e.text("parameters"); e.array(params.len())
+        params.for_each { _, value => e.raw(value) }
+        plugin_body(mut e, node)?
+    }
+}

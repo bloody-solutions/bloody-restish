@@ -1,0 +1,58 @@
+namespace redact
+
+@derive(Copy)
+struct Invalid {}
+
+fn manifest() -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.map(5)
+    e.text("name"); e.text("redact")
+    e.text("version"); e.text("0.1.0")
+    e.text("restish_api_version"); e.u64(2)
+    e.text("description"); e.text("Mask sensitive JSON fields and response headers")
+    e.text("hooks"); e.array(1); e.text("response-middleware")
+    e.finish()
+}
+
+fn run() needs { std.sys.Stdio, std.sys.Env } fails { Invalid, cbor.Error, std.sys.IoError } {
+    let flag = std.sys.Env.arg(0) ?? ""
+    if flag == "--rsh-plugin-manifest" { std.sys.Stdio.write_out(manifest())?; return }
+    if flag == "--rsh-plugin-commands" {
+        let e = cbor.Encoder.new()
+        e.map(2)
+        e.text("protocol_version"); e.u64(1)
+        e.text("commands"); e.array(0)
+        std.sys.Stdio.write_out(e.finish())?
+        return
+    }
+    if flag is "-h" | "--help" {
+        std.sys.Stdio.write_out("""
+        Install with bloody-restish plugin install ./restish-redact
+        Use --middleware redact on a request to mask sensitive JSON keys and headers.
+        Set BLOODY_REDACT_FIELDS to extra comma-separated names, e.g. email,phone.
+        Accepts one Restish response-middleware CBOR message on stdin.
+        """)?
+        std.sys.Stdio.write_out("\n")?
+        return
+    }
+    if !flag.is_empty() { fail Invalid {} }
+    let names = extra_names(std.sys.Env.var("BLOODY_REDACT_FIELDS") ?? "")?
+    let input = std.sys.Stdio.read_all_bytes(16 * 1024 * 1024)?
+    defer input.zeroize()
+    let output = filter(input.view_of(), names)?
+    defer output.zeroize()
+    std.sys.Stdio.write_out(output)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run()?
+            0
+        } catch {
+            Invalid {} => { std.sys.Stdio.eprintln("redact: expected a structured response and valid field names"); 1 },
+            cbor.Error { .. } => { std.sys.Stdio.eprintln("redact: invalid CBOR message"); 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("redact: I/O failed or input exceeded 16 MiB"); 1 },
+        }
+    }
+}

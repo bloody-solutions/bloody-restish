@@ -1,35 +1,33 @@
 namespace signer
 
-fn serve() needs { std.mem.Arena, Token, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    let pending = std.bytes.Bytes.new()
+fn serve() needs { std.mem.Arena, Token, std.Unsafe, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } fails { Problem, std.sys.IoError } {
+    let pending = std.bytes.Bytes.with_capacity(65536)
+    defer pending.zeroize()
     let init = read_message(mut pending)?
     if field(init, "type") != "init" { fail Problem { message: "Expected signer init" } }
-    let params = init.get_text("params") ?? .Null
-    let module = field(params, "module")
-    if module.is_empty() { module = field(params, "path") }
-    if !std.path.is_abs(module) || module.contains("\0") {
-        fail Problem { message: "Provide an absolute PKCS#11 module path" }
-    }
-    let uri = object_url(params)?
-    let secret = "$uri;type=private"
-    defer std.text.zeroize(mut secret)
-    if field(params, "login_not_supported") != "true" {
-        let env = field(params, "pin_env")
-        if env.is_empty() { env = "PKCS11_PIN" }
-        let pin = std.sys.Env.var(env) ?? ""
-        defer std.text.zeroize(mut pin)
-        if pin.is_empty() { fail Problem { message: "Set the token PIN in the selected environment variable" } }
-        secret.push("?pin-value=")
-        std.url.encode_component(mut secret, pin)
-    }
-    if Token.init(0, 0) < 0 { fail Problem { message: "Cannot initialise PKCS#11" } }
-    defer Token.close()
-    if Token.provider(cstring(module)?, 0) < 0 { fail Problem { message: "Cannot open the PKCS#11 provider" } }
-    let cert = certificate("$uri;type=cert")?
-    let key: u64 = 0
-    if Token.new_key(mut key) < 0 { fail Problem { message: "Cannot allocate a key handle" } }
-    defer Token.drop_key(key)
-    if Token.import_key(key, cstring(secret)?, 0) < 0 { fail Problem { message: "Cannot open the selected private key" } }
+    let params = take_field(move init, "params")
+    let selection = selector(params)?
+    let path = module_path(params)?
+    let module = std.ffi.CStr.from_str(path) catch { _ => fail Problem { message: "Invalid module path" } }
+    let lib = Token.load(module, 2) // RTLD_NOW
+    if lib == 0 { fail Problem { message: "Cannot load PKCS#11 provider" } }
+    defer { let _ = Token.unload(lib) }
+    let api = driver(lib)?
+    if Token.lifecycle(api.init, 0) != 0 { fail Problem { message: "Cannot initialise PKCS#11" } }
+    defer { let _ = Token.lifecycle(api.finalise, 0) }
+    let slot = choose_slot(api, selection)?
+    let id: u64 = 0
+    if Token.open(api.open, slot, 4, 0, 0, mut id) != 0 { fail Problem { message: "Cannot open read-only token session" } }
+    defer { let _ = Token.session(api.close, id) }
+    let s = Session { api: api.clone(), id }
+    let label = field(params, "object")
+    let logged_in = login(s, move params)?
+    defer { if logged_in { let _ = Token.session(api.logout, id) } }
+    let pair = select_pair(s, label)?
+    let cert = attribute(s, pair.certificate, 0x11, 65536)?
+    if cert.is_empty() { fail Problem { message: "Missing certificate" } }
+    let kind = key_type(s, pair.key)?
+    if !(kind is 0 | 3) { fail Problem { message: "Unsupported key type" } }
     let ready = cbor.Encoder.new()
     ready.map(2)
     ready.text("type"); ready.text("ready")
@@ -41,7 +39,7 @@ fn serve() needs { std.mem.Arena, Token, std.sys.Env, std.sys.Stdio } fails { Pr
         if field(msg, "type") != "sign" { fail Problem { message: "Expected sign or shutdown" } }
         let reply = cbor.Encoder.new()
         reply.map(1)
-        match try signature(key, msg) {
+        match try signature(s, pair.key, kind, msg) {
             .Ok(bytes) => { reply.text("signature"); reply.bytes(bytes) },
             .Err(Problem { message }) => { reply.text("error"); reply.text(message) },
         }
@@ -50,15 +48,22 @@ fn serve() needs { std.mem.Arena, Token, std.sys.Env, std.sys.Stdio } fails { Pr
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.mem.Arena, Token } {
+    provide { std.sys.Host, std.mem.Arena, std.Unsafe, Token } {
         try {
             if std.sys.Env.arg(0) == .Some("--rsh-plugin-manifest") {
                 let e = cbor.Encoder.new()
-                e.map(4)
+                e.map(5)
                 e.text("name"); e.text("pkcs11")
                 e.text("version"); e.text("0.1.0")
                 e.text("restish_api_version"); e.u64(2)
+                e.text("description"); e.text("Sign TLS client authentication digests on a PKCS#11 token")
                 e.text("hooks"); e.array(1); e.text("tls-signer")
+                std.sys.Stdio.write_out(e.finish())?
+            } else if std.sys.Env.arg(0) == .Some("--rsh-plugin-commands") {
+                let e = cbor.Encoder.new()
+                e.map(2)
+                e.text("protocol_version"); e.u64(1)
+                e.text("commands"); e.array(0)
                 std.sys.Stdio.write_out(e.finish())?
             } else if std.sys.Env.arg(0) == .Some("--help") {
                 std.sys.Stdio.write_out("PKCS#11 TLS signer. Accepts CBOR init, sign and shutdown on stdin.\n")?

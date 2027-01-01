@@ -1,0 +1,61 @@
+namespace redact
+
+const MASK: str = "[REDACTED]"
+
+priv fn normalise(key: str) -> str {
+    std.text.ascii_lower_str(key).replace("_", "").replace("-", "").replace(".", "").replace(" ", "")
+}
+
+fn extra_names(csv: str) -> Set<str> fails { Invalid } {
+    let names: Set<str> = Set.new()
+    if csv.is_empty() { return names }
+    if csv.len() > 8192 { fail Invalid {} }
+    for raw in csv.split(",") {
+        let key = normalise(raw.trim())
+        if key.is_empty() { fail Invalid {} }
+        let _ = names.insert(move key)
+    }
+    names
+}
+
+fn sensitive(key: str, names: Set<str>) -> bool {
+    let k = normalise(key)
+    if names.contains(k) { return true }
+    if k is "passwordhash" | "passwd" | "pin" | "otp" | "jwt" | "session" | "sessionid" |
+        "credentials" | "apikeyid" | "accesskeyid" | "auth" | "bearer" { return true }
+    k.ends_with("password") || k.ends_with("passphrase") || k.ends_with("token") ||
+        k.ends_with("secret") || k.ends_with("secretkey") || k.ends_with("apikey") || k.ends_with("privatekey") ||
+        k.ends_with("accesskey") || k.ends_with("authorization") || k.ends_with("cookie")
+}
+
+// Write the sanitised tree directly. A matching field masks its entire
+// subtree, including lists of keys and objects containing credentials.
+fn write_body(mut e: cbor.Encoder, body: cbor.Value, names: Set<str>) -> bool fails { Invalid, cbor.Error } {
+    let changed = false
+    match body {
+        .Map { entries } => {
+            e.map(entries.len())
+            for pair in entries {
+                let .Text { v: key } = pair.key else { fail Invalid {} }
+                e.text(key)
+                if sensitive(key, names) {
+                    changed = true
+                    e.text(MASK)
+                } else if write_body(mut e, pair.value, names)? { changed = true }
+            }
+        },
+        .Array { items } => {
+            e.array(items.len())
+            for item in items {
+                if write_body(mut e, item, names)? { changed = true }
+            }
+        },
+        .Float { v } => {
+            if !std.f64.is_finite(v) { fail Invalid {} }
+            e.f64(v)
+        },
+        .Null | .Bool { .. } | .Text { .. } | .Unsigned { .. } | .Negative { .. } => e.value(body)?,
+        _ => fail Invalid {},
+    }
+    changed
+}

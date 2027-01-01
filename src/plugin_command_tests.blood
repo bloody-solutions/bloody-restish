@@ -1,0 +1,56 @@
+namespace bloody_restish
+
+test "plugin declarations reject duplicate, reserved and incompatible commands" {
+    let source = r#"{"protocol_version":1,"commands":[{"name":"greet","short":"Hi","passthrough_stdio":true}]}"#
+    let valid = plugin_commands(cbor_encode(std.json.Value.parse(source)?)?)?
+    assert valid.len() == 1 && valid[0].name == "greet" && valid[0].summary == "Hi" && valid[0].passthrough
+    for invalid in [
+        r#"{"commands":[{"name":"api"}]}"#,
+        r#"{"commands":[{"name":"get"}]}"#,
+        r#"{"commands":[{"name":"greet"},{"name":"greet"}]}"#,
+        r#"{"commands":[{"name":"../escape"}]}"#,
+        r#"{"protocol_version":2,"commands":[]}"#,
+    ] {
+        let raw = cbor_encode(std.json.Value.parse(invalid)?)?
+        assert (try plugin_commands(raw)).is_err()
+    }
+    let unknown = std.json.Value.parse(r#"{"restish_api_version":2,"required_features":["unknown"]}"#)?
+    assert (try decode_manifest(cbor_encode(unknown)?)).is_err()
+}
+
+test "explicit registration preserves command options without shadowing built-ins and APIs" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Fs.make_dir_all(plugin_directory()?)?
+        std.sys.Fs.write_atomic("/trusted", "original")?
+        let record = Formatter { path: "/trusted", formats: [], digest: fingerprint("/trusted")?,
+            hooks: ["command", "tls-signer"], commands: [PluginCommand { name: "greet" }] }
+        std.sys.Fs.write_atomic(plugin_file("probe")?, std.json.encode(record))?
+        let opts = plugin_options(["greet", "--who", "Ada", "--rsh-output-format=json", "-f", "-h", "--", "--rsh-status"])?
+        assert opts.plugin_id == "probe" && opts.output == "json"
+        assert opts.words == ["greet", "--who", "Ada", "-f", "-h", "--", "--rsh-status"]
+        assert plugin_options(["--follow", "get", "greet"])?.plugin_id.is_empty()
+        assert plugin_options(["--rsh-profile", "test", "greet"])?.plugin_id == "probe"
+        assert plugin_path("probe", "tls-signer")? == "/trusted"
+        let unsupported: Option<str> = try plugin_path("probe", "loader")
+        assert unsupported.is_none()
+        std.sys.Fs.write_atomic(file_for("greet")?, "{}")?
+        assert plugin_options(["greet", "list"])?.plugin_id.is_empty()
+    }
+}
+
+test "delegated requests return CBOR status, filtered body and request id" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Fs.make_dir_all(directory()?)?
+        let record = Connection { base: "https://example.test", spec: "{}" }
+        std.sys.Fs.write_atomic(file_for("shop")?, std.json.encode(record))?
+        http.ClientStubCtrl.on_get("/items", 200, r#"{"title":"Tea"}"#)
+        let data = std.json.Value.parse(r#"{"method":"GET","uri":"shop/items","filter":"body.title"}"#)?
+        let msg = cbor.decode(cbor_encode(data)?)?
+        let reply = cbor.decode(plugin_http(msg, Options {}, "a")?)?
+        assert plugin_field(reply, "request_id") == "a" && plugin_field(reply, "type") == "http-response"
+        assert plugin_field(reply, "body") == "Tea" && plugin_field(reply, "url") == "https://example.test/items"
+        assert reply.get_text("status") == .Some(.Unsigned { v: 200 })
+    }
+}

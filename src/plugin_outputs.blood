@@ -1,0 +1,86 @@
+namespace bloody_restish
+
+priv fn plugin_done(msg: cbor.Value) -> u8 fails { Problem } {
+    let .Some(raw) = msg.get_text("exit_code") else { return 0 }
+    let n = raw.as_i64() ?? -1
+    if n < 0 || n > 255 { fail Problem { message: "Invalid plugin exit code" } }
+    n.to_u8()
+}
+
+priv fn plugin_response(msg: cbor.Value) -> http.ClientResponse fails { Problem } {
+    let bad = Problem { message: "Invalid plugin response" }
+    let code = (msg.get_text("status") ?? .Null).as_i64() ?? 200
+    if code != 0 && (code < 100 || code > 599) { fail bad }
+    let resp = http.ClientResponse { status: if code == 0 { 200 } else { code.to_u16() } }
+    if msg.get_text("headers") is .Some(.Map { entries }) {
+        for h in entries {
+            let .Text { v: name } = h.key else { fail bad }
+            let .Array { items } = h.value else { fail bad }
+            for item in items {
+                let .Text { v: value } = item else { fail bad }
+                resp.headers.append(name, value) catch { _ => fail bad }
+            }
+        }
+    }
+    let body = msg.get_text("body") ?? .Null
+    if body is .Bytes { v } { resp.body = v.clone() }
+    else { resp.body = std.bytes.of_str(csv_json(body)?.encode()) }
+    resp
+}
+
+priv fn command_output(msg: cbor.Value, kind: str, opts: Options)
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if opts.silent { return }
+    if kind == "response" {
+        let resp = plugin_response(msg)?
+        if opts.output.starts_with("plugin:") {
+            run_formatter(load_formatter(opts.output)?, resp, opts.filter)?
+        } else {
+            render(resp, opts.filter, opts.output, opts.include, opts.columns, opts.sort_by)?
+        }
+    } else if kind is "stdout-data" | "stderr-data" {
+        let .Some(.Bytes { v }) = msg.get_text("data") else { fail Problem { message: "Expected plugin bytes" } }
+        if v.len() > 1_048_576 { fail Problem { message: "Plugin data chunk exceeds 1 MiB" } }
+        let out = kind == "stdout-data"
+        if std.sys.Stdio.is_tty(if out { 1 } else { 2 }) {
+            let safe = terminal_text(std.text.from_utf8_lossy(v))
+            if out { std.sys.Stdio.write_out(safe)? } else { std.sys.Stdio.write_err_bytes(safe)? }
+        } else if out { std.sys.Stdio.write_out(v)? }
+        else { std.sys.Stdio.write_err_bytes(v)? }
+    } else {
+        let prefix = if kind == "warn" { "warning: " } else { "" }
+        std.sys.Stdio.write_err_bytes("$prefix${std.text.escape_term_hazards(plugin_field(msg, "text"))}\n")?
+    }
+}
+
+priv fn plugin_prompt(msg: cbor.Value, kind: str, id: str) -> Vec<u8>
+    needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        return plugin_failure(kind, id, "No interactive terminal")
+    }
+    let prompt = std.text.escape_term_hazards(plugin_field(msg, "message"))
+    if kind == "prompt" && msg.get_text("hidden") == .Some(.Bool { v: true }) {
+        let bytes = std.sys.Tty.prompt_no_echo("$prompt ", 4096) catch {
+            std.sys.IoError { .. } => return plugin_failure(kind, id, "Hidden input unavailable")
+        }
+        defer { bytes.zeroize() }
+        let e = plugin_reply(kind, id, 1)
+        e.text("value")
+        e.text_bytes(bytes.view_of()) catch { cbor.Error { .. } => return plugin_failure(kind, id, "Expected UTF-8 input") }
+        return e.finish()
+    }
+    let suffix = if kind == "confirm" { " [y/N]" } else { "" }
+    std.sys.Stdio.write_err_bytes("$prompt$suffix ")?
+    let answer = std.bytes.Bytes.new()
+    while answer.len() < 4096 {
+        if std.sys.Stdio.read_in_max(mut answer, 1)? == 0 { return plugin_failure(kind, id, "Prompt cancelled") }
+        if answer.view_of()[answer.len()-1] == '\n' { break }
+    }
+    if answer.len() == 4096 { return plugin_failure(kind, id, "Prompt too long") }
+    let text = (answer.to_str() ?? "").trim()
+    let e = plugin_reply(kind, id, 1)
+    e.text("value")
+    if kind == "confirm" { e.bool(std.text.ascii_lower_str(text) is "y" | "yes") }
+    else { e.text(text) }
+    e.finish()
+}

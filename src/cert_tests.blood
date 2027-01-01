@@ -1,0 +1,46 @@
+namespace bloody_restish
+
+test "certificate targets use HTTPS and preserve explicit ports" {
+    let a = cert_target("example.test")?
+    assert a.host == "example.test" && a.port == 443
+    assert cert_target("https://localhost:9000/private?q=1")?.port == 9000
+    assert (try cert_target("http://x.test")).is_err()
+    assert (try cert_target("https://secret@x.test")).is_err()
+    assert (try cert_target("https://x.test/#anchor")).is_err()
+}
+
+test "expiry thresholds include the exact boundary without overflow" {
+    assert cert_warning(-1, 0)
+    assert !cert_warning(1, 0)
+    assert cert_warning(86400, 1)
+    assert !cert_warning(86401, 1)
+    assert cert_warning(86401, std.u64.MAX)
+    assert cert_date(0) == "1970-01-01T00:00:00Z"
+    assert cert_date(253402300799) == "Unix 253402300799"
+}
+
+test "offline inspection reports a synthetic leaf and issuer without asserting trust" {
+    let dates = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_800_000_000_000_000_000 },
+        not_after: std.time.Timestamp { ns: 1_810_000_000_000_000_000 },
+    }
+    let ca = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Inventory CA", validity: dates, key: [2; 32], serial: [7; 16],
+    })?
+    let leaf = tls.cert_leaf_p256("inventory.test", dates, ca, [2; 32], [3; 32], [4; 16])?
+    let cert = cert_details(leaf)?
+    assert cert.issuer == "CN=Inventory CA"
+    assert cert.names == ["DNS:inventory.test"]
+    assert cert.expiry_unix == 1_810_000_000
+    assert (try cert_details([1, 2, 3])).is_err()
+    let chain = cert_chain([leaf.clone(), ca])?
+    assert chain.len() == 2 && chain[0].issuer == chain[1].subject
+    assert (try cert_chain([leaf.clone(), [1, 2, 3]])).is_err()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/leaf.pem", tls.cert_pem(leaf))?
+        assert cert_local("/leaf.pem")?.len() == 1
+        std.sys.Fs.write_atomic("/broken", "not a certificate")?
+        let bad: Option<Vec<CertDetails>> = try cert_local("/broken")
+        assert bad.is_none()
+    }
+}

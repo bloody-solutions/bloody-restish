@@ -31,7 +31,7 @@ priv fn mcp_call(api: Connection, plans: Map<str, McpPlan>, call: mcp.Tool.Call,
     }
     let params: Vec<str> = []
     for key in plan.path_keys { params.push(values.get(key) ?? "") }
-    let op = resolve(api.spec, command_name(call.name), params)?
+    let op = resolve(api.spec, plan.command, params)?
     if !(op.method is "GET" | "HEAD") { fail invalid }
     let req = request(verb(op.method) ?? .Get, "${api.base}${op.path}", opts, .Empty)?
     let resp = send(req, false)?
