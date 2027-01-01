@@ -1,0 +1,123 @@
+namespace signer
+
+struct Problem { message: str }
+
+fn field(msg: cbor.Value, name: str) -> str {
+    if msg.get_text(name) is .Some(.Text { v }) { return v.clone() }
+    ""
+}
+
+fn read_message(mut pending: std.bytes.Bytes) -> cbor.Value
+    needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let bad = Problem { message: "Invalid or incomplete signer message" }
+    let opts = cbor.Options { max_depth: 8, max_bytes: 131072, max_items: 512, allow_trailing: true }
+    loop {
+        if !pending.is_empty() {
+            match try cbor.Doc.parse_with(pending.view_of(), opts) {
+                .Ok(doc) => {
+                    let end = doc.consumed_bytes()
+                    let msg = cbor.decode(pending.view_range(0, end)) catch { _ => fail bad }
+                    pending.consume(end)
+                    return msg
+                },
+                .Err(err) => if !(err.fault is .UnexpectedEof) { fail bad },
+            }
+        }
+        if pending.len() >= 65536 || std.sys.Stdio.read_in_max(mut pending, 4096)? == 0 { fail bad }
+    }
+}
+
+fn object_url(params: cbor.Value) -> str fails { Problem } {
+    let token = field(params, "token_label")
+    if token.is_empty() { token = field(params, "label") }
+    let serial = field(params, "token_serial")
+    if serial.is_empty() { serial = field(params, "serial") }
+    if token.is_empty() == serial.is_empty() || !field(params, "slot").is_empty() {
+        fail Problem { message: "Select one token with token_label or token_serial" }
+    }
+    let uri = "pkcs11:"
+    if !token.is_empty() {
+        uri.push("token=")
+        std.url.encode_component(mut uri, token)
+    } else {
+        uri.push("serial=")
+        std.url.encode_component(mut uri, serial)
+    }
+    let label = field(params, "object")
+    if !label.is_empty() {
+        uri.push(";object=")
+        std.url.encode_component(mut uri, label)
+    }
+    uri
+}
+
+fn serve() needs { std.mem.Arena, Token, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    let init = read_message(mut pending)?
+    if field(init, "type") != "init" { fail Problem { message: "Expected signer init" } }
+    let params = init.get_text("params") ?? .Null
+    let module = field(params, "module")
+    if module.is_empty() { module = field(params, "path") }
+    if !std.path.is_abs(module) || module.contains("\0") {
+        fail Problem { message: "Provide an absolute PKCS#11 module path" }
+    }
+    let uri = object_url(params)?
+    let secret = "$uri;type=private"
+    defer std.text.zeroize(mut secret)
+    if field(params, "login_not_supported") != "true" {
+        let env = field(params, "pin_env")
+        if env.is_empty() { env = "PKCS11_PIN" }
+        let pin = std.sys.Env.var(env) ?? ""
+        defer std.text.zeroize(mut pin)
+        if pin.is_empty() { fail Problem { message: "Set the token PIN in the selected environment variable" } }
+        secret.push("?pin-value=")
+        std.url.encode_component(mut secret, pin)
+    }
+    if Token.init(0, 0) < 0 { fail Problem { message: "Cannot initialise PKCS#11" } }
+    defer Token.close()
+    if Token.provider(cstring(module)?, 0) < 0 { fail Problem { message: "Cannot open the PKCS#11 provider" } }
+    let cert = certificate("$uri;type=cert")?
+    let key: u64 = 0
+    if Token.new_key(mut key) < 0 { fail Problem { message: "Cannot allocate a key handle" } }
+    defer Token.drop_key(key)
+    if Token.import_key(key, cstring(secret)?, 0) < 0 { fail Problem { message: "Cannot open the selected private key" } }
+    let ready = cbor.Encoder.new()
+    ready.map(2)
+    ready.text("type"); ready.text("ready")
+    ready.text("certificate"); ready.bytes(cert)
+    std.sys.Stdio.write_out(ready.finish())?
+    loop {
+        let msg = read_message(mut pending)?
+        if field(msg, "type") == "shutdown" { return }
+        if field(msg, "type") != "sign" { fail Problem { message: "Expected sign or shutdown" } }
+        let reply = cbor.Encoder.new()
+        reply.map(1)
+        match try signature(key, msg) {
+            .Ok(bytes) => { reply.text("signature"); reply.bytes(bytes) },
+            .Err(Problem { message }) => { reply.text("error"); reply.text(message) },
+        }
+        std.sys.Stdio.write_out(reply.finish())?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.mem.Arena, Token } {
+        try {
+            if std.sys.Env.arg(0) == .Some("--rsh-plugin-manifest") {
+                let e = cbor.Encoder.new()
+                e.map(4)
+                e.text("name"); e.text("pkcs11")
+                e.text("version"); e.text("0.1.0")
+                e.text("restish_api_version"); e.u64(2)
+                e.text("hooks"); e.array(1); e.text("tls-signer")
+                std.sys.Stdio.write_out(e.finish())?
+            } else if std.sys.Env.arg(0) == .Some("--help") {
+                std.sys.Stdio.write_out("PKCS#11 TLS signer. Accepts CBOR init, sign and shutdown on stdin.\n")?
+            } else { serve()? }
+            0
+        } catch {
+            Problem { message } => { std.sys.Stdio.eprintln(message); 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Signer I/O failed"); 1 },
+        }
+    }
+}
