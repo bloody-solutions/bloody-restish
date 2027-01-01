@@ -2,6 +2,29 @@
 
 Bulk and read-only MCP are built into the client. CSV runs in-process or as a separate formatter. The PKCS#11 signer and redaction middleware are separate executables. All five are implemented in Blood.
 
+## Installing a release
+
+Only install code you trust. Remote installation runs the downloaded
+executable to read its manifest. `--yes` authorises this step.
+
+```sh
+bloody-restish plugin install OWNER/REPO NAME --yes
+bloody-restish plugin install https://example.org/restish-demo.zip demo --yes --sha256 "$SHA256"
+bloody-restish plugin remove demo
+```
+
+For GitHub the client selects a single asset from the latest release,
+matching `restish-NAME-[VERSION-]OS-CPU`. It requires the asset's SHA-256
+digest from the release metadata or a trusted `--sha256` pin. If both are
+present they must agree. Direct HTTPS URLs always require a pin. Use
+64 hexadecimal digits for the digest of the entire download, including
+any compression. A matching digest alone cannot establish publisher identity.
+
+Downloads are limited to 64 MiB. The installer accepts a bare executable,
+`.zip`, `.tar.gz` or `.tgz`. An archive must contain one matching
+`restish-NAME` executable. The client stores a managed copy and checks its
+digest before use. Removal leaves separately installed local files alone.
+
 ## Running a trusted plugin
 
 ```sh
@@ -14,7 +37,7 @@ make csv-plugin signer redact
 ./bloody-restish plugin remove csv
 ```
 
-Debug and install execute local files. A plugin runs with your permissions and inherits your environment. Check the source, path and permissions first. Registration stores the absolute path and a BLAKE3 digest. Changes require reinstallation. Keep the executable and its parent directories under your control.
+Debug and install run executable files. A plugin runs with your permissions and inherits your environment. Check the source, path and permissions first. Registration stores the absolute path and a BLAKE3 digest. Changes require reinstallation. Keep the executable and its parent directories under your control.
 
 | Restish v2 hook | Selection |
 | --- | --- |
@@ -28,7 +51,7 @@ Debug and install execute local files. A plugin runs with your permissions and i
 
 The host invokes middleware only when explicitly selected. Response middleware can replace a result, drop it or follow one same-origin GET or HEAD per hook. It cannot consume live streams. Credential headers and query strings in callback payloads are masked by default. A request body is included only for a plugin declaring secret access or the final-body feature.
 
-The command protocol supports delegated HTTP, API and profile listings, API specifications, read-only configuration, prompts, progress and output. Callbacks run sequentially. The command deadline is five minutes. Pass-through input must be a finite pipe. A raw output chunk is limited to 1 MiB. The host does not install plugins from remote repositories or discover executables on PATH.
+The command protocol supports delegated HTTP, API and profile listings, API specifications, read-only configuration, prompts, progress and output. Callbacks run sequentially. The command deadline is five minutes. Pass-through input must be a finite pipe. A raw output chunk is limited to 1 MiB. Use `plugin install restish-NAME` for an explicit lookup in absolute PATH directories.
 
 ## Compatibility checks
 
