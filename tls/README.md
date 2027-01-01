@@ -44,7 +44,7 @@ PEM and SoftHSM P-256 identities completed TLS 1.3 against a local test server t
 
 ## OAuth and bindings
 
-Use one grant per invocation. Public clients can use an authorisation code with PKCE and a temporary loopback callback. The provider must allow a dynamic port at `http://127.0.0.1:PORT/callback`. Open the printed link manually. The authorisation URL must use HTTPS and have no existing query. Increase the timeout to allow time for sign-in.
+Public clients can use an authorisation code with PKCE and a temporary loopback callback. The provider must allow a dynamic port at `http://127.0.0.1:PORT/callback`. Open the printed link manually. The authorisation URL must use HTTPS and have no existing query. Increase the timeout to allow time for sign-in.
 
 ```sh
 ./bloody-restish get https://api.example.org -t 3m \
@@ -52,6 +52,37 @@ Use one grant per invocation. Public clients can use an authorisation code with 
   --oauth-authorize-url https://login.example.org/authorize \
   --oauth-token-url https://login.example.org/token
 ```
+
+## Token storage and logout
+
+Use `--oauth-device-url URL` instead of `--oauth-authorize-url` for a device
+grant. For client credentials, supply `--oauth-client-secret-env CLIENT_SECRET`
+instead. The default method is `client_secret_basic`. Select
+`--oauth-auth-method client_secret_post` for a provider that requires it.
+Repeat `--oauth-param KEY=VALUE` for extra grant parameters such as an
+audience. Keep secrets out of command-line arguments.
+
+Named operations cache OAuth tokens automatically. Direct URL requests
+and Restish aliases require `--oauth-cache NAME` to opt in. Profile, API
+origin, token endpoint, client and scope are part of the cache key. Access
+and refresh tokens are **plaintext** in `bloody-restish/oauth` under the
+configuration root. The directory uses mode 0700 and records use 0600.
+Use `--no-oauth-cache` to keep credentials in memory for one invocation.
+
+The client refreshes public grants within 30 seconds of expiry and repeats
+client credentials grants as needed. A rejected buffered GET or HEAD can
+trigger one new authentication attempt. Streams and requests with hooks
+are never replayed this way. Replaying a write requires `--rsh-retry-unsafe`.
+Avoid concurrent refreshes of one rotating grant. Logout clears local
+records without revoking tokens at the provider.
+
+```sh
+bloody-restish api auth logout shop
+bloody-restish api auth logout shop -p dev
+bloody-restish api auth logout shop --all-profiles
+```
+
+## Explicit bindings
 
 For a connected API, bind a header API key or bearer scheme explicitly. OAuth and OpenID Connect bindings use an existing bearer token. Only the environment variable name, destination and scheme metadata are saved. Inspection reports whether the variable is set. Use `-p NAME` for a saved profile.
 
