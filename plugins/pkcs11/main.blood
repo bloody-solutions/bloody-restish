@@ -1,56 +1,5 @@
 namespace signer
 
-struct Problem { message: str }
-
-fn field(msg: cbor.Value, name: str) -> str {
-    if msg.get_text(name) is .Some(.Text { v }) { return v.clone() }
-    ""
-}
-
-fn read_message(mut pending: std.bytes.Bytes) -> cbor.Value
-    needs { std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    let bad = Problem { message: "Invalid or incomplete signer message" }
-    let opts = cbor.Options { max_depth: 8, max_bytes: 131072, max_items: 512, allow_trailing: true }
-    loop {
-        if !pending.is_empty() {
-            match try cbor.Doc.parse_with(pending.view_of(), opts) {
-                .Ok(doc) => {
-                    let end = doc.consumed_bytes()
-                    let msg = cbor.decode(pending.view_range(0, end)) catch { _ => fail bad }
-                    pending.consume(end)
-                    return msg
-                },
-                .Err(err) => if !(err.fault is .UnexpectedEof) { fail bad },
-            }
-        }
-        if pending.len() >= 65536 || std.sys.Stdio.read_in_max(mut pending, 4096)? == 0 { fail bad }
-    }
-}
-
-fn object_url(params: cbor.Value) -> str fails { Problem } {
-    let token = field(params, "token_label")
-    if token.is_empty() { token = field(params, "label") }
-    let serial = field(params, "token_serial")
-    if serial.is_empty() { serial = field(params, "serial") }
-    if token.is_empty() == serial.is_empty() || !field(params, "slot").is_empty() {
-        fail Problem { message: "Select one token with token_label or token_serial" }
-    }
-    let uri = "pkcs11:"
-    if !token.is_empty() {
-        uri.push("token=")
-        std.url.encode_component(mut uri, token)
-    } else {
-        uri.push("serial=")
-        std.url.encode_component(mut uri, serial)
-    }
-    let label = field(params, "object")
-    if !label.is_empty() {
-        uri.push(";object=")
-        std.url.encode_component(mut uri, label)
-    }
-    uri
-}
-
 fn serve() needs { std.mem.Arena, Token, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let pending = std.bytes.Bytes.new()
     let init = read_message(mut pending)?
