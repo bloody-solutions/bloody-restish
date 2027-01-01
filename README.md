@@ -2,21 +2,22 @@
 
 [![CI](https://github.com/bloody-solutions/bloody-restish/actions/workflows/check.yml/badge.svg)](https://github.com/bloody-solutions/bloody-restish/actions/workflows/check.yml)
 
-Call APIs, turn OpenAPI operations into shell commands and check JSON responses in scripts. The CLI, four plugins, tests and [benchmark harness](bench/README.md) are written in [Blood](https://github.com/anomalyco/blood). The executable runs independently of Go and Restish.
+Call APIs, turn OpenAPI operations into shell commands and check JSON responses in scripts. The CLI, five plugins, tests and [benchmark harness](bench/README.md) are written in [Blood](https://github.com/anomalyco/blood). The executable runs independently of Go and Restish.
+
+**Experimental.** The [TLS 1.3 and cryptography code](tls/README.md) is written in Blood and is unaudited. Do not use it in production.
 
 ## Build
 
-Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang 19, Git and GNU Make. The first build fetches the locked Blood packages and AWS-LC for TLS. Tested on x86-64 Linux.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang 19, Git and GNU Make. The first build fetches the locked Blood packages. Tested on x86-64 Linux.
 
 ```sh
 git clone https://github.com/bloody-solutions/bloody-restish.git
 cd bloody-restish
 make check
 ./bloody-restish --help
-make install
 ```
 
-The default install path is `~/.local/bin/bloody-restish`. Set `BLOOD_CC` to the absolute path of your Clang executable if needed. Install `libgnutls28-dev` on Ubuntu and run `make -j3 ci` to check all packages, including the optional signer.
+`make install` writes to `~/.local/bin/bloody-restish`. Set `BLOOD_CC` to the absolute path of your Clang executable if needed. Run `make -j3 ci` to check all packages, including the optional signer.
 
 ## Check an API in a script
 
@@ -50,7 +51,7 @@ bloody-restish --stream https://example.org/events -f body.data.name -o lines --
 
 `edit` previews changed paths with `--dry-run`. Without it, review the confirmation before a conditional PUT. The client uses ETag or Last-Modified. Only use `--force` when you accept overwriting a resource without a validator. Omit the fields to use an absolute executable path in `EDITOR`.
 
-Use `-c json`, `yaml`, `csv` or `cbor` to encode structured input. Redirecting a single unfiltered response preserves the body bytes. Output formats include raw, JSON, YAML, CBOR, gron, CSV, table, lines and NDJSON. Use `--stream` to read SSE or NDJSON as it arrives. SSE events expose `event`, `data` and any `id` or `retry`.
+Use `-c json`, `yaml`, `csv` or `cbor` to encode structured input. Redirecting a single unfiltered response preserves the body bytes. Output formats include raw, JSON, YAML, CBOR, gron, CSV, table, TOON, image, lines and NDJSON. Use `--stream` to read SSE or NDJSON as it arrives. SSE events expose `event`, `data` and any `id` or `retry`.
 
 JSON arrays follow same-origin next links for up to 25 pages. Use `--rsh-no-paginate` to stop after one. Use `-L` for same-origin GET and HEAD redirects. HTTP 3xx, 4xx and 5xx responses exit with 3, 4 and 5. Override with `--rsh-ignore-status-code` or check an expected status explicitly.
 
@@ -66,11 +67,11 @@ bloody-restish api profile shop staging https://staging.example.org --token-env 
 bloody-restish shop get-item 42 -p staging
 ```
 
-This example assumes a `getItem` operation at `/items/{id}`. Supply path arguments in template order. A declared query parameter such as `pageSize` becomes `--page-size`. Use `-q pageSize=10` for names that clash with built-in flags.
+For `/items/{id}`, `getItem` becomes `get-item`. Without an ID use `get-items-id`. The client also reads `x-cli-name` and `x-cli-aliases`. Supply path arguments in template order. A declared query parameter such as `pageSize` becomes `--page-size`. Use `-q pageSize=10` for names that clash with built-in flags.
 
 Without `--spec`, connect and sync fetch `openapi.json` below the base URL. Supply a local file or same-origin URL for OpenAPI 3.x JSON or YAML. Repeat `--spec` when syncing a custom source. The chosen base takes precedence over servers in the document.
 
-Profiles store only the token variable name. Use `-p` or `RSH_PROFILE` to select one. For OAuth, set `--oauth-token-url URL` and `--oauth-client-id-env CLIENT_ID`. Add `--oauth-client-secret-env CLIENT_SECRET` for client credentials or `--oauth-device-url URL` for public device clients. Use HTTPS. Tokens last one invocation.
+Profiles store only the token variable name. Use `-p` or `RSH_PROFILE` to select one. For OAuth, set `--oauth-token-url URL` and `--oauth-client-id-env CLIENT_ID`. Add `--oauth-client-secret-env CLIENT_SECRET` for client credentials, `--oauth-device-url URL` for device clients or `--oauth-authorize-url URL` for [PKCE](tls/README.md). Tokens last one invocation.
 
 Run `config set 'timeout: 10s, retry: 1'` to store request defaults. Inspect with `config show` or `config path`. Explicit flags take precedence. Pick another defaults file with `--rsh-config` or `RSH_CONFIG`.
 
@@ -81,11 +82,12 @@ Run `config set 'timeout: 10s, retry: 1'` to store request defaults. Inspect wit
 | [Bulk](src/bulk.blood) | In a dedicated directory run `bloody-restish bulk init URL`. Use `bulk status`, `bulk diff` and `bulk pull` to review changes. `bulk push` writes edits to the server. |
 | [CSV](src/csv.blood) | Use `-o csv` or pipe data through `csv --encode` and `csv --decode`. The reader returns strings. |
 | [MCP](src/mcp.blood) | `bloody-restish mcp serve shop` exposes the connected API's GET and HEAD operations as tools over stdio. |
-| [PKCS#11](plugins/pkcs11/README.md) | `make check-signer` builds and tests a separate Blood signer for the Restish v2 CBOR TLS signer protocol using GnuTLS and a device driver. |
+| [PKCS#11](plugins/pkcs11/README.md) | `make check-signer` builds and tests the Blood signer. Use [mutual TLS](tls/README.md) with a device driver or a PEM key. |
+| [Redact](plugins/redact/README.md) | Build with `make redact`, register `./build/restish-redact` and use `--middleware redact` to mask sensitive fields. |
 
 Keep bulk snapshots private. Pull preserves edits. Reset discards them. Explicitly naming a new or missing file on push can create or delete a remote resource. See `bulk --help` first.
 
-Run `make csv-plugin`, then `bloody-restish plugin install ./build/restish-csv` and select `-o plugin:csv`. This registers the executable in place. Reinstall after rebuilding. Install and debug execute local code with your permissions and environment. Use trusted plugins only.
+Run `make csv-plugin`, then `bloody-restish plugin install ./build/restish-csv` and select `-o plugin:csv`. This registers the executable in place. Reinstall after rebuilding. Install and debug execute local code with your permissions and environment. Use trusted plugins only. See [plugin hooks and limits](plugins/README.md).
 
 ## Compatibility
 
@@ -93,6 +95,6 @@ This is an independent implementation targeting [Restish 2.3.0](https://github.c
 
 - Filters cover projections, comparisons, slices, sorting and a subset of jq pipelines. Arbitrary jq expressions are unsupported.
 - Buffered responses default to 8 MiB. Change this with `--rsh-max-body-size`. Collected pages and streams are capped at 8 MiB.
-- OpenAPI commands require operation IDs. Local settings and bulk snapshots have their own formats. Bulk runs sequentially.
-- External hosting supports local formatters. Other hook types, direct hardware mTLS and OAuth authorisation code flows remain open.
-- Generate static completions with `bloody-restish shell completion bash`, `zsh` or `fish`.
+- Local settings and bulk snapshots have their own formats. Bulk runs sequentially. Imported API security schemes require [explicit credential bindings](tls/README.md).
+- Only TLS 1.3 is supported. Server verification is mandatory. Remote plugin installation, the full Restish config schema and persistent OAuth token storage are unsupported.
+- Generate static completions with `shell completion bash`, `zsh` or `fish`. Preview `shell setup zsh --dry-run` before applying with `--yes`.

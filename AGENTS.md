@@ -18,7 +18,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 - Use Blood 0.0.30 and Clang 19.
 - Run `make check` for the client and built-in plugins.
-- Run `make -j3 ci` with GnuTLS development files for the full check.
+- Run `make -j3 ci` for the full check. Use `make` for builds with client authentication.
 - Keep tests offline. Use Blood's fake layers or a loopback service.
 - Compare timings using [the same benchmark](bench/README.md) when changing performance.
 - Keep response data on stdout and diagnostics on stderr. Never log tokens or PINs.
