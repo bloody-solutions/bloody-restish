@@ -61,7 +61,7 @@ test "YAML preserves a nested JSON document" {
     assert compare_json(text, spec_json(formatted)?, [])?.is_empty()
 }
 
-test "redirects opt in and never forward a credential across origins" {
+test "redirects default to same-origin reads and never forward a credential across origins" {
     provide { OAuthBrowser.Disabled, std.sys.Process.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
         for target in ["/from", "/to", "https://other.test/x"] {
             let h = http.ClientHeaders.new()
@@ -70,8 +70,8 @@ test "redirects opt in and never forward a credential across origins" {
             http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target { target: path }, 302, move h, []))
         }
         http.ClientStubCtrl.on_get("/to", 200, "ok")
-        assert execute(parse(["get", "example.test/from"])?)? == 3
-        assert execute(parse(["-L", "get", "example.test/loop"])?)? == 0
+        assert execute(parse(["--no-follow", "get", "example.test/from"])?)? == 3
+        assert execute(parse(["get", "example.test/loop"])?)? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "ok"
         let failed0: Option<u8> = try execute(parse(["-L", "example.test/stop", "-H", "Authorization: Bearer abc"])?)
         assert failed0.is_none()

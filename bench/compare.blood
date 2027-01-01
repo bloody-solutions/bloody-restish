@@ -1,0 +1,88 @@
+namespace bench
+
+// Clients can reject arguments and exit before opening a socket. Avoid
+// charging the full connection timeout for every such failure.
+fn serve(mut child: std.sys.IoChild, listener: std.os.Fd, response: [u8], method: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..100 {
+        if readable(listener, 50_000_000)? {
+            reply(listener, response, std.text.ascii_upper_str(method))?
+            return true
+        }
+        if child.try_wait()? is .Some(_) { return false }
+    }
+    fail std.sys.io(.TimedOut, "waiting for client")
+}
+
+fn exercise(binary: str, home: str, url: str, listener: std.os.Fd, c: Case) -> bool
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let args: Vec<str> = [c.method.clone(), url.clone()]
+    if !c.filter.is_empty() {
+        args.push("-f")
+        args.push(c.filter.clone())
+    }
+    if !c.language.is_empty() {
+        args.push("--rsh-filter-lang")
+        args.push(c.language.clone())
+    }
+    if !c.output.is_empty() {
+        args.push("-o")
+        args.push(c.output.clone())
+    }
+    if c.collect {
+        args.push("--rsh-collect")
+        args.push("--rsh-max-items")
+        args.push("3")
+    }
+    let response = response_bytes(c)
+    let streams = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cli(binary, args, home), streams)?
+    let received = serve(mut child, listener, response.view_of(), c.method) catch {
+        err => {
+            std.sys.IoChild.abort(move child)
+            fail err
+        }
+    }
+    let result = std.sys.IoChild.close(move child)?
+    if result.timed_out { fail std.sys.io(.TimedOut, "waiting for response processing") }
+    if received && matches(c, result) { return true }
+    let why = if received { "wrong response" } else { "no request" }
+    let want = "exit=${c.code} stdout=${std.json.encode(c.expected)}"
+    let got = "${result.status} stdout=${std.json.encode(result.stdout)} stderr=${std.json.encode(result.stderr)}"
+    std.sys.Stdio.eprintln("FAIL $binary ${args} ${c.status} ${c.mime} ${c.encoding} ($why): expected $want, got $got")
+    false
+}
+
+fn compare(args: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError } {
+    if args.len() != (if args[0] == "--fixtures" { 2 } else { 3 }) {
+        std.sys.Stdio.eprintln("Usage: bench --fixtures CLIENT | bench --compare CLIENT REFERENCE")
+        return 2
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/items"
+    let checks = cases()
+    let failed = false
+    for i in 1..args.len() {
+        let path = std.sys.Fs.resolve(args[i])?
+        let dir = std.r#test.TempDir.with_prefix("compare")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let count: u64 = 0
+        for c in checks {
+            let passed = exercise(path, dir.path(), url, listener, c) catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("FAIL ${args[i]} ${c.method} ${c.filter} ${c.output}: $path ($kind)")
+                    if kind == .TimedOut { return 1 }
+                    false
+                }
+            }
+            if passed { count = count + 1 } else { failed = true }
+        }
+        std.sys.Stdio.write_out("$path $count/${checks.len()} passed\n")?
+    }
+    if failed { 1 } else { 0 }
+}

@@ -82,7 +82,7 @@ test "malformed stream records close the response and preserve earlier output" {
 test "unsupported streaming options fail before any request" {
     provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
         let req = http.ClientRequest.get("https://local/feed")
-        for opts in [Options { output: "table" }, Options { cache: true }, Options { retries: 1 }] {
+        for opts in [Options { output: "table" }, Options { cache: true }, Options { retries: 1, retry_explicit: true }] {
             let code: Option<u8> = try stream_request(req, opts)
             assert code.is_none()
         }

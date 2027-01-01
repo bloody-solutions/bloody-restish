@@ -44,13 +44,14 @@ fn usage() -> str {
       -d DATA             Send text, JSON or - for stdin
       -c TYPE             json, yaml, cbor, csv, text or a MIME type
       -f PATH             Select status, headers or a path like body.items[0].name
+      --rsh-filter-lang LANG  jq or shorthand (default auto)
       -o FORMAT           auto, raw, json, yaml, cbor, gron, image, toon, table, csv, lines or ndjson
       -o plugin:NAME      Use an explicitly installed local formatter
       --rsh-print PARTS   Request (H headers, B body), response (h, b), pretty (p), colour (c)
       --rsh-sort-by KEY   Sort table rows by column
       --stream            Emit live SSE data or NDJSON records
-      -L, --follow        Follow same-origin redirects on GET and HEAD
-      --rsh-max-body-size N   Response limit in MiB (default 8, 0 selects 100)
+      --no-follow         Stop at the first redirect (same-origin GET and HEAD follow by default)
+      --rsh-max-body-size N   Response limit in MiB (default 100, 0 selects 100)
       --rsh-columns LIST  Comma-separated table columns
       --cache             Cache explicitly public GETs with max-age
       --rsh-no-cache      Bypass the cache
@@ -58,8 +59,8 @@ fn usage() -> str {
       --rsh-max-pages N   Maximum same-origin pages (default 25)
       --rsh-max-items N   Limit collected items
       --rsh-collect       Collect NDJSON into an array
-      --rsh-retry N       Retry transient HTTP errors on safe reads (up to 5)
-      --rsh-retry-max-wait TIME  Maximum wait per retry (default 30s)
+      --rsh-retry N       Retry transient HTTP errors on safe reads (default 2, up to 5)
+      --rsh-retry-max-wait TIME  Cap a server-requested delay (default 5m)
       --rsh-retry-unsafe  Allow replay of writes with --rsh-retry
       -t TIME             Timeout in minutes, seconds or ms (default 30s)
       --expect PATH=JSON  Check a field or status (repeatable, exit 1 on mismatch)

@@ -38,7 +38,7 @@ priv fn PageBuffer.append(mut p: PageBuffer, data: [u8], lines: bool) fails { Pr
 }
 
 fn pages(req: http.ClientRequest, opts: Options, move resp: http.ClientResponse) -> http.ClientResponse
-    needs { http.Client, std.sys.Stdio } fails { Problem }
+    needs { http.Client, std.sys.Stdio, std.sys.Clock } fails { Problem }
 {
     if !resp.is_ok() || opts.output == "raw" && opts.filter.is_empty() { return resp }
     let follow = req.method is .Get && req.body.is_empty() && !opts.no_paginate
@@ -81,7 +81,7 @@ fn pages(req: http.ClientRequest, opts: Options, move resp: http.ClientResponse)
         if url_bytes > 1024 * 1024 { fail Problem { message: "Pagination URL history exceeds 1 MiB" } }
         let request = req.clone()
         request.url = move target
-        let page = send(request, opts.verbose)?
+        let page = retry_send(request, opts)?
         if !page.is_ok() { return page }
         result.append(page.bytes(), is_ndjson(page)) catch { std.json.Bad { .. } => fail invalid, _ => ? }
         number += 1

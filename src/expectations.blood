@@ -19,7 +19,7 @@ fn verify_response(resp: http.ClientResponse, checks: Vec<Expectation>) -> bool
     needs { std.sys.Stdio } fails { Problem } {
     let matched = true
     for check in checks {
-        let ok = if (try select_value(resp, check.path)) is .Ok(value) {
+        let ok = if (try select_value(resp, check.path, "", true)) is .Ok(value) {
             compare_json(check.expected, value.encode(), [])?.is_empty()
         } else { false }
         if !ok {

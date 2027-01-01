@@ -34,7 +34,7 @@ priv fn cache_directory() -> str needs { std.sys.Env, std.sys.Fs } fails { Probl
 
 fn cached_send(req: http.ClientRequest, opts: Options) -> http.ClientResponse
     needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
-    if !cacheable_request(req, opts) { return send(req, opts.verbose)? }
+    if !cacheable_request(req, opts) { return retry_send(req, opts)? }
     let dir = cache_directory()?
     let key = std.enc.hex_str(std.hash.blake3(req.url))
     let path = std.path.join(dir, "br-v1-$key.rsh")
@@ -45,8 +45,8 @@ fn cached_send(req: http.ClientRequest, opts: Options) -> http.ClientResponse
         if opts.verbose { std.sys.Stdio.eprintln("Cache hit") }
         return resp
     }
-    let resp = send(req, opts.verbose)?
-    cache_save(dir, key, resp, now)?
+    let resp = retry_send(req, opts)?
+    cache_save(dir, key, resp, std.time.wall_ns() / 1_000_000_000)?
     resp
 }
 

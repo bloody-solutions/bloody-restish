@@ -47,7 +47,7 @@ priv fn terminal_text(text: str) -> str {
     safe
 }
 
-pub fn render(resp: http.ClientResponse, filter: str, output: str, include: bool, columns: str = "", sort_by: str = "")
+pub fn render(resp: http.ClientResponse, filter: str, output: str, include: bool, columns: str = "", sort_by: str = "", lang: str = "")
     needs { std.sys.Stdio } fails { Problem, std.sys.IoError }
 {
     let tty = std.sys.Stdio.is_tty(1)
@@ -72,13 +72,13 @@ pub fn render(resp: http.ClientResponse, filter: str, output: str, include: bool
         else { std.sys.Stdio.write_out(resp.bytes())? }
         return
     }
-    if output == "cbor" && (filter.is_empty() || filter == "body") && is_cbor(media_type(resp)) {
+    if output == "cbor" && (filter.is_empty() || (filter == "body" && lang != "jq")) && is_cbor(media_type(resp)) {
         // Preserve CBOR-only values such as byte strings and semantic tags.
         cbor.validate(resp.bytes(), cbor_limits()) catch { _ => fail Problem { message: "Invalid or oversized CBOR" } }
         std.sys.Stdio.write_out(resp.bytes())?
         return
     }
-    let value = select_value(resp, filter)?
+    let value = select_value(resp, filter, lang)?
     if output == "cbor" {
         std.sys.Stdio.write_out(cbor_encode(value)?)?
         return

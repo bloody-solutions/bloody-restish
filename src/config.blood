@@ -6,11 +6,11 @@ namespace bloody_restish
 @std.Json(deny_unknown_fields)
 priv struct Defaults {
     timeout: str = "30s",
-    retry: u64 = 0,
-    retry_max_wait: str = "30s",
+    retry: u64 = 2,
+    retry_max_wait: str = "5m",
     max_pages: u64 = 25,
     max_items: u64 = 0,
-    max_body_size: u64 = 8,
+    max_body_size: u64 = 100,
     cache: bool = false,
     output: str = "auto",
 }

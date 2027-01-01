@@ -1,0 +1,83 @@
+namespace bloody_restish
+
+priv fn jq_lookup(v: std.json.Value, key: str) -> std.json.Value fails { Problem } {
+    if !v.is_null() && !v.is_object() { fail Problem { message: "Expected an object for field access" } }
+    if v.get_view(key) is .Some(child) { return child.to_owned() }
+    .Null
+}
+
+priv fn jq_index(v: std.json.Value, s: str) -> std.json.Value fails { Problem } {
+    if s.starts_with("\"") { return jq_lookup(v, jq_name(s)?)? }
+    if v.is_null() { return .Null }
+    if s.contains(":") {
+        let bounds = jq_parts(s, ':')?
+        if bounds.len() != 2 { fail jq_syntax() }
+        return jq_slice(v, bounds[0], bounds[1])?
+    }
+    let .List { items } = v else { fail Problem { message: "Expected an array for indexing" } }
+    let digits = s.strip_prefix("-") ?? s.clone()
+    let offset = std.num.parse_u64(digits) catch { _ => fail jq_syntax() }
+    if offset > items.len() { return .Null }
+    let index = if s.starts_with("-") && offset != 0 { items.len()-offset } else { offset }
+    if index >= items.len() { return .Null }
+    items.get(index).clone()
+}
+
+priv fn jq_iter(mut ctx: JqBudget, mut out: Vec<std.json.Value>, v: std.json.Value) fails { Problem } {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { jq_emit(mut ctx, mut out, items.get(i).clone())? }
+        },
+        .Object { values, .. } => {
+            for entry in jq_members(v) { jq_emit(mut ctx, mut out, values.get(entry.pos).clone())? }
+        },
+        _ => fail Problem { message: "Expected an array or object for iteration" },
+    }
+}
+
+priv fn jq_path(mut ctx: JqBudget, move values: Vec<std.json.Value>, s: str) -> Vec<std.json.Value> fails { Problem } {
+    let i: u64 = 0
+    while i < s.len() {
+        let field = s.byte(i) == '.'
+        if field {
+            i += 1
+            if i == s.len() {
+                if i == 1 { return values }
+                fail jq_syntax()
+            }
+        }
+        let bracket = s.byte(i) == '['
+        let key = ""
+        if bracket {
+            let end = jq_skip(s, i)?
+            key = s[i+1..end-1].trim().clone()
+            i = end
+        } else if field && s.byte(i) == '"' {
+            let end = jq_skip(s, i)?
+            key = jq_name(s[i..end].clone())?
+            i = end
+        } else {
+            if !field || !(std.text.is_ascii_alpha(s.byte(i)) || s.byte(i) == '_') { fail jq_syntax() }
+            let start = i
+            while i < s.len() && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_') { i += 1 }
+            key = s[start..i].clone()
+        }
+        let optional = i < s.len() && s.byte(i) == '?'
+        if optional { i += 1 }
+        let out: Vec<std.json.Value> = []
+        for v in values {
+            if bracket && key.is_empty() {
+                if optional && !v.is_object() && !v.is_array() { continue }
+                jq_iter(mut ctx, mut out, v)?
+            } else {
+                let item = if bracket { try jq_index(v, key) } else { try jq_lookup(v, key) }
+                match move item {
+                    .Ok(value) => jq_emit(mut ctx, mut out, move value)?,
+                    .Err(err) => { if !optional { fail err } },
+                }
+            }
+        }
+        values = move out
+    }
+    values
+}

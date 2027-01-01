@@ -37,7 +37,8 @@ priv fn response_text(resp: http.ClientResponse) -> str fails { Problem } {
     }
 }
 
-priv fn select_value(resp: http.ClientResponse, filter: str) -> std.json.Value fails { Problem } {
+priv fn select_value(resp: http.ClientResponse, filter: str, lang: str = "", strict: bool = false) -> std.json.Value fails { Problem } {
+    if is_jq(filter, lang) { return jq_response(resp, response_value(resp)?, filter)? }
     if filter == "status" { return std.json.Value.from_u64(resp.status.to_u64()) }
     if filter == "headers" {
         let obj = std.json.object()
@@ -62,7 +63,8 @@ priv fn select_value(resp: http.ClientResponse, filter: str) -> std.json.Value f
     let body = response_value(resp)?
     if filter.is_empty() || filter == "body" { return body }
     if filter == "body." || filter.starts_with("body.[") { fail Problem { message: "Expected a field after body." } }
-    project(body, filter)?
+    if strict { return project(body, filter)? }
+    short_select(body, filter)?
 }
 
 priv fn plain(v: std.json.Value) -> str { v.as_str() ?? v.encode() }

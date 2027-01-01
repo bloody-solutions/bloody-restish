@@ -14,7 +14,7 @@ fn stream_request(req: http.ClientRequest, opts: Options) -> u8
     if !opts.collect && !(opts.output is "" | "ndjson" | "lines") {
         fail Problem { message: "Choose -o ndjson or -o lines for live output, or use --rsh-collect" }
     }
-    if opts.cache || opts.retries > 0 || !opts.checks.is_empty() {
+    if opts.cache || (opts.retry_explicit && opts.retries > 0) || !opts.checks.is_empty() {
         fail Problem { message: "Streaming does not support --cache, --rsh-retry or --expect" }
     }
     let request = req.clone()
@@ -31,7 +31,7 @@ fn stream_request(req: http.ClientRequest, opts: Options) -> u8
     }
     let (status, headers, body) = opened.into_parts()
     defer http.Client.close_body_quiet(move body)
-    let resp = http.ClientResponse { status, headers, method: req.method }
+    let resp = http.ClientResponse { status, headers, method: req.method, url: req.url.clone() }
     if opts.verbose { std.sys.Stdio.eprintln("< HTTP $status") }
     if (opts.include || req.method is .Head) && !opts.silent { render(resp, "", "raw", true)? }
     if req.method is .Head { return status_code(status, opts.ignore_status) }
@@ -62,7 +62,7 @@ fn stream_request(req: http.ClientRequest, opts: Options) -> u8
         state.collected.push_byte(']')
         state.response.body = state.collected.into_vec()
         let format = if opts.output.is_empty() { "json" } else { opts.output.clone() }
-        render(state.response, opts.filter, format, false, opts.columns)?
+        render(state.response, opts.filter, format, false, opts.columns, opts.sort_by, opts.filter_lang)?
     }
     0
 }

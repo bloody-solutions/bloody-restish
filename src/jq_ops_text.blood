@@ -1,0 +1,80 @@
+namespace bloody_restish
+
+priv fn jq_repeat(s: str, times: std.json.Value) -> std.json.Value fails { Problem } {
+    let .Some(n) = times.as_f64() else { fail Problem { message: "Expected a numeric repetition count" } }
+    if n < 0.0 { return .Null }
+    if s.is_empty() || n < 1.0 { return .Str { value: "" } }
+    let large = Problem { message: "jq string too large" }
+    if n > 8_388_608.0 { fail large }
+    let count = std.f64.trunc(n).to_u64()
+    if s.len() > 8_388_608 / count { fail large }
+    let text = ""
+    for i in 0..count { text.push(s) }
+    .Str { value: move text }
+}
+
+priv fn jq_split(s: str, sep: str) -> std.json.Value fails { Problem } {
+    let out = std.buf.new<std.json.Value>()
+    let start: u64 = 0
+    while start < s.len() {
+        if out.len() >= 250_000 { fail Problem { message: "Too many jq string parts" } }
+        if sep.is_empty() {
+            let end = start + std.text.decode_char(s, start).len
+            out.push(.Str { value: s[start..end].clone() })
+            start = end
+        } else {
+            let .Ok(offset) = try std.text.find(s[start..s.len()], sep) else { break }
+            out.push(.Str { value: s[start..start+offset].clone() })
+            start += offset + sep.len()
+        }
+    }
+    if !sep.is_empty() {
+        if out.len() >= 250_000 { fail Problem { message: "Too many jq string parts" } }
+        out.push(.Str { value: s[start..s.len()].clone() })
+    }
+    .List { items: move out }
+}
+
+priv fn jq_append(mut text: str, s: str) fails { Problem } {
+    if text.len() + s.len() > 8_388_608 { fail Problem { message: "jq string too large" } }
+    text.push(s)
+}
+
+priv fn jq_join(items: buf<std.json.Value>, sep: str) -> std.json.Value fails { Problem } {
+    let text = ""
+    for i in 0..items.len() {
+        let v = items[i]
+        if i > 0 { jq_append(mut text, sep)? }
+        if v.is_null() { continue }
+        if v.is_array() || v.is_object() { fail Problem { message: "Expected scalar values for jq join" } }
+        if v is .Str { value } { jq_append(mut text, value)? }
+        else { jq_append(mut text, v.encode())? }
+    }
+    .Str { value: move text }
+}
+
+priv fn jq_text_fn(s: str, name: str, args: Vec<std.json.Value>) -> std.json.Value fails { Problem } {
+    if args.len() == 0 {
+        if name == "utf8bytelength" { return std.json.Value.from_u64(s.len()) }
+        if name == "ascii_upcase" { return .Str { value: std.text.ascii_upper_str(s) } }
+        if name == "ascii_downcase" { return .Str { value: std.text.ascii_lower_str(s) } }
+        if name == "trim" { return .Str { value: s.trim() } }
+        if name == "explode" {
+            let out = std.buf.new<std.json.Value>()
+            for c in s.chars() {
+                if out.len() >= 250_000 { fail Problem { message: "Too many jq code points" } }
+                let code: u32 = c
+                out.push(std.json.Value.from_u64(code.to_u64()))
+            }
+            return .List { items: move out }
+        }
+    }
+    if args.len() == 1 && args[0] is .Str { value: pat } {
+        if name == "split" { return jq_split(s, pat)? }
+        if name == "startswith" { return .Bool { value: s.starts_with(pat) } }
+        if name == "endswith" { return .Bool { value: s.ends_with(pat) } }
+        if name == "ltrimstr" { return .Str { value: s.strip_prefix(pat) ?? s.clone() } }
+        if name == "rtrimstr" { return .Str { value: s.strip_suffix(pat) ?? s.clone() } }
+    }
+    fail Problem { message: "Unsupported jq string function or arguments" }
+}

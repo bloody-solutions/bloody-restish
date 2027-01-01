@@ -1,0 +1,73 @@
+namespace bloody_restish
+
+priv fn encoded_reply(coding: str, move bytes: Vec<u8>)
+    needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.set("Content-Encoding", coding)?
+    h.set("Content-Length", "${bytes.len()}")?
+    h.set("Content-Type", "application/json")?
+    h.set("ETag", "\"v1\"")?
+    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, headers: move h, body: move bytes }))
+}
+
+test "buffered requests negotiate compression and decode gzip, deflate and zstd" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let req = request(.Get, "example.test", Options {}, .Empty)?
+        let data = std.bytes.of_str(r#"{"n":1}"#)
+        http.ClientStubCtrl.set_chunk_size(3)
+        for scheme in ["gzip", "deflate", "zstd"] {
+            let bytes = match scheme {
+                "deflate" => std.compress.deflate.deflate_zlib(data.view_of()),
+                "zstd" => std.compress.zstd.compress(data.view_of()),
+                _ => std.compress.gzip.compress(data.view_of()),
+            }
+            encoded_reply(scheme, move bytes)?
+            let resp = send(req, false)?
+            assert resp.body == data && resp.header("Content-Type") == .Some("application/json")
+            assert !resp.headers.contains("Content-Length") && !resp.headers.contains("Content-Encoding")
+            assert resp.header("ETag") == .Some("W/\"v1\"")
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        for r in sent {
+            let advertised = r.headers.get("Accept-Encoding") ?? ""
+            assert advertised.contains("gzip") && advertised.contains("deflate") && advertised.contains("zstd")
+        }
+    }
+}
+
+test "compressed responses obey the decoded size limit and corruption never triggers retries" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let req = http.ClientRequest.get("https://example.test/secret").with_max_response_bytes(128)
+        let data = std.bytes.of_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        let bytes = data.clone()
+        for i in 0..10 { bytes.push_bytes(data.view_of()) }
+        let zipped = std.compress.gzip.compress(bytes.view_of())
+        assert zipped.len() < req.max_response_bytes
+        encoded_reply("gzip", move zipped)?
+        let limited = try retry_send(req, Options {})
+        assert limited is .Err(Problem { message }) && message == "Response exceeds 128 bytes"
+        for scheme in ["gzip", "gzip, deflate", "zstd", "deflate"] {
+            encoded_reply(scheme, [1, 2, 3])?
+            let corrupt = try retry_send(req, Options {})
+            assert corrupt is .Err(Problem { message }) && message == "Failed to decode the HTTP response"
+        }
+        assert http.ClientStubCtrl.request_count() == 5 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "explicit content negotiation and range requests preserve wire bytes" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let data = std.compress.gzip.compress(b"{}")
+        encoded_reply("gzip", data.clone())?
+        for header in ["Accept-Encoding: gzip", "Range: bytes=0-100"] {
+            let req = request(.Get, "example.test", Options { headers: [header.clone()] }, .Empty)?
+            let resp = send(req, false)?
+            assert resp.body == data && resp.header("Content-Encoding") == .Some("gzip")
+        }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get_all("Accept-Encoding") == ["gzip"]
+        assert !sent[1].headers.contains("Accept-Encoding")
+    }
+}

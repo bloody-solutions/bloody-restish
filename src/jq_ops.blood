@@ -1,0 +1,86 @@
+namespace bloody_restish
+
+priv fn jq_merge(mut keys: buf<str>, mut values: buf<std.json.Value>, changes: std.json.Value, deep: bool, mut positions: Map<str, u64>) fails { Problem } {
+    let bad = Problem { message: "Expected jq objects" }
+    let .Object { keys: names, values: updates } = changes else { fail bad }
+    for i in 0..changes.len() {
+        if positions.lookup(names[i]) is .Some(pos) {
+            if deep && values[pos].is_object() && updates[i].is_object() {
+                values[pos] = jq_combine(values[pos], updates[i], true)?
+            } else { values[pos] = updates[i].clone() }
+        } else {
+            if keys.len() >= 250_000 { fail Problem { message: "Too many jq object keys" } }
+            positions.insert(names[i].clone(), keys.len())
+            keys.push(names[i].clone())
+            values.push(updates[i].clone())
+        }
+    }
+}
+
+priv fn jq_combine(a: std.json.Value, b: std.json.Value, deep: bool) -> std.json.Value fails { Problem } {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    let positions: Map<str, u64> = Map.new()
+    jq_merge(mut keys, mut values, a, false, mut positions)?
+    jq_merge(mut keys, mut values, b, deep, mut positions)?
+    .Object { keys, values }
+}
+
+priv fn jq_array_op(a: buf<std.json.Value>, op: str, b: buf<std.json.Value>) -> std.json.Value fails { Problem } {
+    let out = std.buf.new<std.json.Value>()
+    if op == "+" {
+        if a.len() + b.len() > 250_000 { fail Problem { message: "Too many jq array elements" } }
+        for i in 0..a.len() { out.push(a[i].clone()) }
+        for i in 0..b.len() { out.push(b[i].clone()) }
+    } else {
+        if a.len() > 250_000 || b.len() > 250_000 { fail Problem { message: "Too many jq array elements" } }
+        let sorted: Vec<std.json.Value> = []
+        for i in 0..b.len() { sorted.push(b[i].clone()) }
+        sorted.sort_by { x, y => jq_order(x, y) }
+        for i in 0..a.len() {
+            let lo: u64 = 0
+            let hi = sorted.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if jq_order(sorted[mid], a[i]) is .Less { lo = mid + 1 } else { hi = mid }
+            }
+            if lo >= sorted.len() || !(jq_order(sorted[lo], a[i]) is .Equal) { out.push(a[i].clone()) }
+        }
+    }
+    .List { items: move out }
+}
+
+priv fn jq_binary(left: std.json.Value, op: str, right: std.json.Value) -> std.json.Value fails { Problem } {
+    if op == "and" { return .Bool { value: jq_truthy(left) && jq_truthy(right) } }
+    if op == "or" { return .Bool { value: jq_truthy(left) || jq_truthy(right) } }
+    if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
+        let ok = match jq_order(left, right) {
+            .Equal => op == "==" || op == "<=" || op == ">=",
+            .Less => op == "!=" || op == "<" || op == "<=",
+            .Greater => op == "!=" || op == ">" || op == ">=",
+        }
+        return .Bool { value: ok }
+    }
+    if op == "+" && left.is_null() { return right.clone() }
+    if op == "+" && right.is_null() { return left.clone() }
+    if left.is_number() && right.is_number() { return jq_numeric(left, op, right)? }
+    if (op == "+" || op == "*") && left.is_object() && right.is_object() {
+        return jq_combine(left, right, op == "*")?
+    }
+    if (op == "+" || op == "-") && left is .List { items: a } && right is .List { items: b } {
+        return jq_array_op(a, op, b)?
+    }
+    if left is .Str { value: s } {
+        if op == "*" { return jq_repeat(s, right)? }
+        if right is .Str { value: t } {
+            if op == "/" { return jq_split(s, t)? }
+            if op == "+" {
+                let joined = s.clone()
+                jq_append(mut joined, t)?
+                return .Str { value: move joined }
+            }
+        }
+    }
+    if op == "*" && right is .Str { value } { return jq_repeat(value, left)? }
+    fail Problem { message: "Incompatible operands for jq operator" }
+}

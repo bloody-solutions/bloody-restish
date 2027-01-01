@@ -1,0 +1,67 @@
+namespace bloody_restish
+
+priv fn jq_real(x: f64) -> std.json.Value fails { Problem } {
+    if !std.f64.is_finite(x) { fail Problem { message: "Non-finite jq result" } }
+    let text = std.json.Value.from_f64(x).encode()
+    if text == "-0.0" { return std.json.Value.from_i64(0) }
+    .Number { value: std.json.Number { text: text.strip_suffix(".0") ?? text.clone() } }
+}
+
+priv fn jq_integer(v: std.json.Value) -> Option<std.bigint.BigInt> {
+    let .Number { value } = v else { return .None }
+    if value.text.len() > 1024 { return .None }
+    try std.bigint.BigInt.parse(value.text)
+}
+
+priv fn jq_numeric(a: std.json.Value, op: str, b: std.json.Value) -> std.json.Value fails { Problem } {
+    let zero = Problem { message: "Division by zero in jq" }
+    if jq_integer(a) is .Some(x) && jq_integer(b) is .Some(y) {
+        if (op == "%" || op == "/") && y.is_zero() { fail zero }
+        if op == "/" && (x.rem(y) catch { _ => fail zero }).is_zero() {
+            return .Number { value: std.json.Number { text: (x.div(y) catch { _ => fail zero }).to_str() } }
+        }
+        if op == "+" || op == "-" || op == "*" || op == "%" {
+            let z = if op == "+" { x.add(y) } else if op == "-" { x.sub(y) } else if op == "*" { x.mul(y) }
+                    else { x.rem(y) catch { _ => fail zero } }
+            return .Number { value: std.json.Number { text: z.to_str() } }
+        }
+    }
+    let bad = Problem { message: "Invalid jq arithmetic" }
+    let .Some(x) = a.as_f64() else { fail bad }
+    let .Some(y) = b.as_f64() else { fail bad }
+    if op == "+" { return jq_real(x + y)? }
+    if op == "-" { return jq_real(x - y)? }
+    if op == "*" { return jq_real(x * y)? }
+    if op == "/" {
+        if y == 0.0 { fail zero }
+        return jq_real(x / y)?
+    }
+    if op == "%" {
+        let d = std.f64.trunc(y)
+        if d == 0.0 { fail zero }
+        return jq_real(std.f64.trunc(x) % d)?
+    }
+    fail bad
+}
+
+priv fn jq_math(v: std.json.Value, name: str) -> std.json.Value fails { Problem } {
+    if name == "abs" || name == "fabs" || name == "length" {
+        if v is .Number { value } {
+            return .Number { value: std.json.Number { text: value.text.strip_prefix("-") ?? value.text.clone() } }
+        }
+    }
+    if name == "floor" || name == "ceil" || name == "round" || name == "trunc" {
+        if jq_integer(v) is .Some(_) { return v.clone() }
+    }
+    let .Some(n) = v.as_f64() else { fail Problem { message: "Expected a number in jq" } }
+    if name == "floor" { return jq_real(std.f64.floor(n))? }
+    if name == "ceil" { return jq_real(std.f64.ceil(n))? }
+    if name == "round" { return jq_real(std.f64.round(n))? }
+    if name == "trunc" { return jq_real(std.f64.trunc(n))? }
+    if name == "sqrt" { return jq_real(std.f64.sqrt(n))? }
+    if name == "log" { return jq_real(std.f64.ln(n))? }
+    if name == "exp" { return jq_real(std.f64.exp(n))? }
+    if name == "sin" { return jq_real(std.f64.sin(n))? }
+    if name == "cos" { return jq_real(std.f64.cos(n))? }
+    fail Problem { message: "Unknown jq function" }
+}

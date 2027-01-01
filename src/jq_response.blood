@@ -1,0 +1,53 @@
+namespace bloody_restish
+
+priv fn is_jq(filter: str, lang: str) -> bool {
+    if filter.is_empty() || lang == "shorthand" { return false }
+    if lang == "jq" { return true }
+    let s = filter.trim()
+    if s.starts_with(".") || s.starts_with("(") || s.starts_with("[.") || s.starts_with("{") { return true }
+    let name = s[0..(s.find("(") ?? s.len())].trim()
+    name is "keys" | "keys_unsorted" | "length" | "type" | "map" | "select" | "has" | "tojson" | "tostring" |
+        "any" | "all" | "empty" | "values" | "contains" | "first" | "last"
+}
+
+priv fn jq_links(resp: http.ClientResponse) -> std.json.Value fails { Problem } {
+    let obj = std.json.object()
+    if resp.url.is_empty() || resp.header("Link").is_none() { return obj.finish() }
+    let data = link_targets(resp.url, resp.headers)?
+    let .Ok(.List { items }) = try std.json.Value.parse(data) else { fail Problem { message: "Invalid links" } }
+    let seen: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let .Some(rel) = row.get_view("rel") else { continue }
+        let .Some(href) = row.get_view("href") else { continue }
+        for key in (rel.as_str() ?? "").split_whitespace() {
+            if seen.insert(key.clone()) { obj.push(key, href) }
+        }
+    }
+    obj.finish()
+}
+
+priv fn jq_response(resp: http.ClientResponse, body: std.json.Value, filter: str) -> std.json.Value fails { Problem } {
+    if filter.len() > 4096 { fail Problem { message: "Filter exceeds 4096 bytes" } }
+    let headers = std.json.object()
+    let all = std.json.object()
+    let seen: Set<str> = Set.new()
+    for h in resp.headers.entries() {
+        let name = std.text.ascii_lower_str(h.name)
+        if name == "connection" || !seen.insert(name) { continue }
+        headers.push(h.name, .Str { value: std.text.from_utf8_lossy(h.value) })
+        let items = std.buf.new<std.json.Value>()
+        for value in resp.headers.get_all(h.name) { items.push(.Str { value: value.clone() }) }
+        all.push(h.name, .List { items })
+    }
+    let obj = std.json.object()
+    obj.push("status", std.json.Value.from_u64(resp.status.to_u64()))
+    obj.push("headers", headers.finish())
+    obj.push("headers_all", all.finish())
+    obj.push("links", jq_links(resp)?)
+    // The Blood client currently sends HTTP/1.1 and does not expose a negotiated version.
+    obj.push("proto", .Str { value: "HTTP/1.1" })
+    obj.push("body", body)
+    let ctx = JqBudget {}
+    jq_result(jq_eval(mut ctx, obj.finish(), filter, 0)?)
+}

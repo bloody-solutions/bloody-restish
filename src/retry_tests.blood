@@ -1,0 +1,98 @@
+namespace bloody_restish
+
+test "response limit and retry defaults agree with an empty settings file" {
+    for opts in [parse([])?, from_defaults(checked_defaults("{}")?)?] {
+        assert opts.retries == 2 && opts.retry_wait_ms == 300_000
+        assert request(.Get, "example.test", opts, .Empty)?.max_response_bytes == 104_857_600
+    }
+    assert parse(["--rsh-max-body-size", "0"])?.max_mib == 100
+}
+
+test "retry hints honour HTTP dates, seconds, X-Retry-In durations and caps" {
+    provide { std.sys.Clock.Test } {
+        let h = http.ClientHeaders.new()
+        h.set("X-Retry-In", "250ms")?
+        assert retry_hint(h, 300_000) == .Some(250)
+        h.set("Retry-After", "Thu, 01 Jan 1970 00:01:00 GMT")?
+        assert retry_hint(h, 300_000) == .Some(60_000)
+        h.set("Retry-After", "0")?
+        assert retry_hint(h, 300_000) == .Some(0)
+        h.set("Retry-After", "18446744073709551615")?
+        assert retry_hint(h, 300_000) == .Some(300_000)
+        h.set("Retry-After", "invalid")?
+        h.set("X-Retry-In", "2")?
+        assert retry_hint(h, 300_000) == .Some(2000)
+        h.set("X-Retry-In", "20m")?
+        assert retry_hint(h, 300_000) == .Some(300_000)
+        h.set("X-Retry-In", "-1")?
+        assert retry_hint(h, 300_000).is_none()
+    }
+}
+
+test "retry transient statuses with capped waits and preserve the final response" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let req = http.ClientRequest.get("https://example.test/items?secret=hidden")
+        let statuses: Vec<u16> = [408, 429, 500, 502, 503, 504, 409, 425, 501]
+        for status in statuses {
+            let h = http.ClientHeaders.new()
+            h.set("Retry-After", "999")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, status, move h, [65]))
+            let start = std.sys.Clock.now()
+            let resp = retry_send(req, Options { retry_wait_ms: 10 })?
+            let count: u64 = if status is 409 | 425 | 501 { 1 } else { 3 }
+            assert resp.status == status && resp.body == [65]
+            assert http.ClientStubCtrl.request_count() == count
+            assert std.sys.Clock.now() - start == (count - 1) * 10_000_000
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+        }
+        let warnings = std.sys.Stdio.Capture.stderr_text()?
+        assert warnings.contains("retry 2/2") && !warnings.contains("hidden")
+    }
+}
+
+test "retry transport errors on reads only and never retry certificate or size failures" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let req = http.ClientRequest.get("https://example.test")
+        http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: .Timeout { phase: .Header } }))
+        assert (try retry_send(req, Options { silent: true })).is_err()
+        assert http.ClientStubCtrl.request_count() == 3 && std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert (try retry_send(req, Options { retries: 0 })).is_err()
+        assert http.ClientStubCtrl.request_count() == 4
+        req.body = .Text { data: "payload" }
+        assert (try retry_send(req, Options {})).is_err()
+        assert http.ClientStubCtrl.request_count() == 5
+        req.body = .Empty
+        http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: .Tls { kind: .BadCert, detail: "" } }))
+        assert (try retry_send(req, Options {})).is_err()
+        assert http.ClientStubCtrl.request_count() == 6
+        req.max_response_bytes = 1
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 503, body: [1, 2] }))
+        assert (try retry_send(req, Options {})).is_err()
+        assert http.ClientStubCtrl.request_count() == 7
+    }
+}
+
+test "only GET and HEAD without a body retry without explicit replay consent" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 500 }))
+        let methods: Vec<http.Method> = [.Post, .Put, .Patch, .Delete, .Options]
+        for method in methods {
+            let req = http.ClientRequest.new(method, "https://example.test")
+            let _ = retry_send(req, Options {})?
+            assert http.ClientStubCtrl.request_count() == 1
+            let _ = retry_send(req, Options { retry_unsafe: true })?
+            assert http.ClientStubCtrl.request_count() == 4
+            http.ClientStubCtrl.clear_requests()
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("repeat side effects")
+        let req = http.ClientRequest.post("https://example.test")
+        http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: .Timeout { phase: .Header } }))
+        assert (try retry_send(req, Options {})).is_err()
+        assert http.ClientStubCtrl.request_count() == 1
+        assert (try retry_send(req, Options { retry_unsafe: true })).is_err()
+        assert http.ClientStubCtrl.request_count() == 4
+        assert (try retry_send(http.ClientRequest.new(.Head, "https://example.test"), Options {})).is_err()
+        assert http.ClientStubCtrl.request_count() == 7
+    }
+}

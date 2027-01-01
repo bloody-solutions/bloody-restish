@@ -61,14 +61,18 @@ fn run_request(opts: Options, external: bool) -> u8
     let req = request(method ?? fallback, target, settings, move body)?
     plugin_before(mut req, settings)?
     if !opts.silent && !opts.parts.is_empty() { print_request(req, opts.parts)? }
-    if settings.stream { return stream_request(req, settings)? }
+    if settings.stream {
+        return provide { http.Client.Decompress(req.max_response_bytes) } { stream_request(req, settings)? }
+    }
     let result = fetch_redirects(mut req, settings)?
+    if render_records(result, settings)? { return 0 }
     let resp = pages(req, settings, move result)?
     if plugin_after(req, mut resp, settings)? { return 0 }
     let matched = verify_response(resp, opts.checks)?
     if !opts.silent {
-        if formatter is .Some(plugin) { run_formatter(plugin, resp, opts.filter)? }
-        else { print_response(resp, opts)? }
+        page_filter(mut resp, mut settings)?
+        if formatter is .Some(plugin) { run_formatter(plugin, resp, settings.filter, settings.filter_lang)? }
+        else { print_response(resp, settings)? }
     }
     if !matched { return 1 }
     status_code(resp.status, opts.ignore_status || opts.checks.any { c => c.path == "status" })

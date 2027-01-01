@@ -3,6 +3,7 @@ namespace bloody_restish
 // Keep just the current line/event across reads unless collection was requested.
 priv struct LiveRecords {
     sse: bool,
+    data_only: bool = false,
     parser: http.SseParser = http.SseParser.new(),
     line: std.bytes.Bytes = std.bytes.Bytes.new(),
     count: u64 = 0,
@@ -32,11 +33,9 @@ priv fn LiveRecords.emit(mut state: LiveRecords, record: std.json.Value, opts: O
         state.collected.push_str(json)
     } else if !opts.silent {
         // An array is a single stream record, never a batch of independent lines.
-        let selected = if opts.filter.is_empty() || opts.filter == "body" {
-            record.clone()
-        } else if opts.filter is "status" | "headers" || opts.filter.starts_with("headers.") {
-            select_value(state.response, opts.filter)?
-        } else { project(record, opts.filter)? }
+        let selected = if opts.filter.is_empty() && state.sse && state.data_only {
+            jq_lookup(record, "data")?
+        } else { record_value(state.response, record, opts)? }
         let line = if opts.output == "lines" {
             std.text.escape_term_hazards(selected.as_str() ?? selected.encode())
         } else { selected.encode() }

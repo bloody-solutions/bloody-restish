@@ -16,7 +16,7 @@ test "Link parsing respects quotes, parameters, commas, multiple headers and rel
 }
 
 test "pagination resolves each Link against its own page and preserves headers" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
         let req = http.ClientRequest.get("https://example.test/items?sort=x").with_header("X-Key", "ok")?
         let first = page_fixture("[1]", "<?page=2>; rel=next")?
         let h = http.ClientHeaders.new()
@@ -33,7 +33,7 @@ test "pagination resolves each Link against its own page and preserves headers" 
 }
 
 test "pagination never forwards credentials across origins or follows a cycle" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
         let req = http.ClientRequest.get("https://local.test/a").with_bearer("secret")?
         for target in ["//else.test/x", "http://local.test/x", "https://local.test:81/x",
                        "https://secret@local.test/x", "/a", "/b/../a"] {
@@ -47,7 +47,7 @@ test "pagination never forwards credentials across origins or follows a cycle" {
 }
 
 test "pagination limits count the first page and stop before additional requests" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
         let req = http.ClientRequest.get("http://x/a")
         let page = page_fixture("[1,2]", "</b>; rel=next")?
         assert pages(req, Options { no_paginate: true }, page.clone())?.text()? == "[1,2]"
@@ -61,16 +61,17 @@ test "pagination limits count the first page and stop before additional requests
 }
 
 test "a failed later page replaces partial results" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
         let req = http.ClientRequest.get("http://x/a")
         http.ClientStubCtrl.on_get("/b", 503, "busy")
         let resp = pages(req, Options {}, page_fixture("[1]", "</b>; rel=next")?)?
         assert resp.status == 503 && resp.text()? == "busy"
+        assert http.ClientStubCtrl.request_count() == 3
     }
 }
 
 test "finite NDJSON handles empty lines, CRLF, exact numbers and item caps" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
         let req = http.ClientRequest.get("http://x/logs")
         let text = "{\"id\":1}\r\n\n  9007199254740993 \ntrue"
         let stream = page_fixture(text, "")?
@@ -86,7 +87,7 @@ test "finite NDJSON handles empty lines, CRLF, exact numbers and item caps" {
 }
 
 test "invalid NDJSON fails rather than silently dropping a record" {
-    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
         for text in ["1\nnope\n", "[] {}"] {
             let stream = page_fixture(text, "")?
             stream.headers.set("Content-Type", "application/jsonl")?

@@ -1,0 +1,63 @@
+namespace bench
+
+struct Case {
+    filter: str = "",
+    expected: str,
+    language: str = "",
+    method: str = "get",
+    output: str = "json",
+    code: u8 = 0,
+    status: str = "200 OK",
+    mime: str = "application/json",
+    body: str = "",
+    encoding: str = "",
+    collect: bool = false,
+}
+
+fn response_bytes(c: Case) -> std.bytes.Bytes {
+    let plain = std.bytes.of_str(if c.body.is_empty() { sample() } else { c.body.clone() })
+    let body = match c.encoding {
+        "gzip" => std.compress.gzip.compress(plain.view_of()),
+        "deflate" => std.compress.deflate.deflate_zlib(plain.view_of()),
+        _ => move plain,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${c.status}\r\nContent-Type: ${c.mime}\r\nCache-Control: no-store\r\n")
+    if !c.encoding.is_empty() { out.push_str("Content-Encoding: ${c.encoding}\r\n") }
+    out.push_str("X-Trace: demo\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    if c.method != "head" { out.push_bytes(body.view_of()) }
+    out
+}
+
+fn content_cases() -> Vec<Case> {
+    let nd = "{\"id\":1}\n{\"id\":2}\n"
+    let sse = ": ping\n\nevent: update\ndata: {\"id\":1}\n\nevent: update\ndata: {\"id\":2}\n\n"
+    [
+        Case { filter: "body.items.price", expected: "[2,3,4]" },
+        Case { filter: "body.missing", expected: "null" },
+        Case { filter: "body.items[8]", expected: "null" },
+        Case { filter: "body.items[].missing", expected: "[]" },
+        Case { filter: "body.items[0].nothing", expected: "null" },
+        Case { filter: "body.items[-8].name", expected: "null" },
+        Case { filter: "body.items[price > 8].name", expected: "[]" },
+        Case { filter: "body.note.nested", expected: "null" },
+        Case { encoding: "gzip", filter: "body.items[1].name", expected: "\"Juice\"" },
+        Case { encoding: "deflate", filter: "body.items[].id", expected: "[1,2,3]" },
+        Case { body: r#"[{"id":1},{"id":null},{},{"id":0}]"#, filter: "body[].id", expected: "[1,null,0]" },
+        Case { mime: "application/x-ndjson", body: nd.clone(), output: "ndjson", expected: nd.clone() },
+        Case { mime: "application/x-ndjson", body: nd.clone(), output: "lines", filter: "body.id", expected: "1\n2\n" },
+        Case { mime: "application/x-ndjson", body: nd.clone(), collect: true, filter: "body.id", expected: "[1,2]" },
+        Case { mime: "text/event-stream", body: sse.clone(), output: "lines", filter: "body.data.id", expected: "1\n2\n" },
+        Case { mime: "text/event-stream", body: sse.clone(), collect: true, filter: "body.data.id", expected: "[1,2]" },
+    ]
+}
+
+test "wire length uses compressed bytes and HEAD omits the body" {
+    let c = Case { expected: "{}", body: "{}", encoding: "gzip" }
+    let get = response_bytes(c)
+    c.method = "head"
+    let head = response_bytes(c).to_str()?
+    assert head.ends_with("\r\n\r\n")
+    assert head.contains("Content-Encoding: gzip\r\n")
+    assert head.contains("Content-Length: ${get.len() - head.len()}\r\n")
+}

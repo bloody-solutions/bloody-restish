@@ -1,28 +1,9 @@
 namespace bloody_restish
 
-// Replaying a body or mutating operation requires an explicit opt-in. If Retry-After is too far
-// away or uses an unrecognised format, return the response to the caller.
 fn fetch_request(req: http.ClientRequest, opts: Options) -> http.ClientResponse
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client }
     fails { Problem, std.sys.IoError } {
-    let resp = cached_send(req, opts)?
-    if !opts.retry_unsafe && (!(req.method is .Get | .Head | .Options) || !req.body.is_empty()) { return resp }
-    let delay: i64 = 200
-    for attempt in 0..opts.retries {
-        if !(resp.status is 429 | 502 | 503 | 504) { break }
-        let backoff = resp.header("Retry-After") ?? (resp.header("X-Retry-In") ?? "")
-        let wait = if !backoff.is_empty() {
-            let header = backoff
-            let n = std.num.parse_u64(header.trim()) ?? 3601
-            if n > 3600 { break }
-            n.to_i64() * 1000
-        } else { delay }
-        if wait > opts.retry_wait_ms.to_i64() { break }
-        std.time.sleep(std.time.millis(wait))
-        resp = send(req, opts.verbose)?
-        delay *= 2
-    }
-    resp
+    cached_send(req, opts)?
 }
 
 // Short content-type names encode structured input. Bytes supplied by a
@@ -42,7 +23,7 @@ fn fetch_redirects(mut req: http.ClientRequest, opts: Options) -> http.ClientRes
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client }
     fails { Problem, std.sys.IoError } {
     let resp = fetch_request(req, opts)?
-    if !opts.follow { return resp }
+    if opts.no_follow || !(req.method is .Get | .Head) || !req.body.is_empty() { return resp }
     let seen: Set<str> = Set.new()
     let _ = seen.insert(req.url.clone())
     let bad = Problem { message: "Refusing an invalid or cross-origin redirect" }

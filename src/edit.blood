@@ -62,6 +62,6 @@ fn edit(opts: Options) -> u8
     if result.status == 412 || result.status == 409 {
         fail Problem { message: "Edit conflict. Fetch the latest version and review your changes" }
     }
-    if !opts.silent { render(result, opts.filter, opts.output, opts.include, opts.columns, opts.sort_by)? }
+    if !opts.silent { render(result, opts.filter, opts.output, opts.include, opts.columns, opts.sort_by, opts.filter_lang)? }
     status_code(result.status, false)
 }

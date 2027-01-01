@@ -1,0 +1,31 @@
+namespace bloody_restish
+
+priv fn jq_bound(s: str, size: u64, fallback: u64) -> u64 fails { Problem } {
+    if s.is_empty() { return fallback }
+    let digits = s.strip_prefix("-") ?? s.clone()
+    let offset = std.num.parse_u64(digits) catch { _ => fail jq_syntax() }
+    if offset > size { offset = size }
+    if s.starts_with("-") && offset != 0 { return size-offset }
+    offset
+}
+
+priv fn jq_slice(v: std.json.Value, start: str, end: str) -> std.json.Value fails { Problem } {
+    let size = v.len()
+    if v.as_str_view() is .Some(s) { size = std.text.char_count(s) }
+    let a = jq_bound(start, size, 0)?
+    let b = jq_bound(end, size, size)?
+    if v.as_str_view() is .Some(s) {
+        if b <= a { return .Str { value: "" } }
+        let i: u64 = 0
+        let from: u64 = 0
+        for j in 0..b {
+            if j == a { from = i }
+            i += std.text.decode_char_bounded(s, i, s.len()).len
+        }
+        return .Str { value: s[from..i].clone() }
+    }
+    let .List { items } = v else { fail Problem { message: "Expected an array or string for slicing" } }
+    let out = std.buf.new<std.json.Value>()
+    if a < b { for i in a..b { out.push(items.get(i).clone()) } }
+    .List { items: move out }
+}

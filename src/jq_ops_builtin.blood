@@ -1,0 +1,79 @@
+namespace bloody_restish
+
+priv fn jq_convert(v: std.json.Value, name: str) -> std.json.Value fails { Problem } {
+    if name == "tostring" && v.is_str() { return v.clone() }
+    if name == "tojson" || name == "tostring" { return .Str { value: v.encode() } }
+    if name == "tonumber" && v.is_number() { return v.clone() }
+    if name == "toboolean" && v.is_bool() { return v.clone() }
+    let bad = Problem { message: "Invalid jq conversion" }
+    let .Str { value } = v else { fail bad }
+    if name != "fromjson" && value.trim() != value { fail bad }
+    let parsed = std.json.Value.parse(value) catch { _ => fail bad }
+    if name == "tonumber" && !parsed.is_number() { fail bad }
+    if name == "toboolean" && !parsed.is_bool() { fail bad }
+    move parsed
+}
+
+priv fn jq_object_fn(v: std.json.Value, name: str, sep: str = "") -> std.json.Value fails { Problem } {
+    let .Object { keys, values } = v else { fail Problem { message: "Expected jq object" } }
+    let out = std.buf.new<std.json.Value>()
+    if name == "keys_unsorted" {
+        for i in 0..v.len() { out.push(.Str { value: keys[i].clone() }) }
+    } else if name == "keys" {
+        for member in jq_members(v) { out.push(.Str { value: member.key.clone() }) }
+    } else if name == "to_entries" {
+        for m in jq_members(v) { out.push(jq_entry(.Str { value: m.key.clone() }, values[m.pos])) }
+    } else if name == "join" || name == "add" {
+        for m in jq_members(v) { out.push(values[m.pos].clone()) }
+        if name == "join" { return jq_join(out, sep)? }
+        return jq_add(out)?
+    } else { return jq_aggregate(values, name)? }
+    .List { items: move out }
+}
+
+priv fn jq_builtin(input: std.json.Value, name: str, args: Vec<std.json.Value>) -> std.json.Value fails { Problem } {
+    let bad = Problem { message: "Unsupported jq function or invalid arguments" }
+    if args.len() == 0 {
+        if input.is_null() && (name == "first" || name == "last") { return .Null }
+        if name == "type" { return .Str { value: jq_type(input) } }
+        if name == "not" { return .Bool { value: !jq_truthy(input) } }
+        if name == "values" { return input.clone() }
+        if name == "length" {
+            if input.is_bool() { fail bad }
+            if input.is_number() { return jq_math(input, name)? }
+            if input is .Str { value } { return std.json.Value.from_u64(std.text.char_count(value)) }
+            return std.json.Value.from_u64(input.len())
+        }
+        if name == "tonumber" || name == "fromjson" || name == "tostring" || name == "tojson" || name == "toboolean" {
+            return jq_convert(input, name)?
+        }
+    }
+    if (input.is_object() || input.is_array()) && input.len() > 250_000 { fail Problem { message: "Too many jq elements" } }
+    if args.len() == 1 {
+        if name is "index" | "rindex" | "indices" { return jq_indices(input, args[0], name)? }
+        if name == "has" { return .Bool { value: jq_has(input, args[0])? } }
+        if name == "in" { return .Bool { value: jq_has(args[0], input)? } }
+        if name == "contains" || name == "inside" {
+            if jq_type(input) != jq_type(args[0]) { fail bad }
+            let budget: u64 = 1_000_000
+            if name == "inside" { return .Bool { value: jq_contains(args[0], input, mut budget)? } }
+            return .Bool { value: jq_contains(input, args[0], mut budget)? }
+        }
+        if name == "join" && args[0] is .Str { value: sep } {
+            if input is .List { items } { return jq_join(items, sep)? }
+            if input.is_object() { return jq_object_fn(input, name, sep)? }
+        }
+        if name == "flatten" && input is .List { items } {
+            let .Some(depth) = args[0].as_u64() else { fail bad }
+            let out = std.buf.new<std.json.Value>()
+            jq_flatten(mut out, items, depth)?
+            return .List { items: move out }
+        }
+    }
+    if input is .Str { value } { return jq_text_fn(value, name, args)? }
+    if args.len() != 0 { fail bad }
+    if input is .List { items } { return jq_array_fn(items, name)? }
+    if input.is_object() { return jq_object_fn(input, name)? }
+    if input.is_number() { return jq_math(input, name)? }
+    fail bad
+}

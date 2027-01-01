@@ -68,7 +68,7 @@ priv fn bulk_index(checkout: BulkCheckout, opts: Options) -> Map<str, BulkResour
     needs { http.Client, std.sys.Stdio } fails { Problem } {
     let resp = send(request(.Get, checkout.url, opts, .Empty)?, opts.verbose)?
     if !resp.is_ok() { fail Problem { message: "Collection returned HTTP ${resp.status}" } }
-    let list = select_value(resp, checkout.filter)?
+    let list = select_value(resp, checkout.filter, "", true)?
     let .List { items } = list else { fail Problem { message: "Expected a collection array. Try -f body.items" } }
     if items.len() > 10000 { fail Problem { message: "Bulk limit is 10000 items" } }
     let result: Map<str, BulkResource> = Map.new()
