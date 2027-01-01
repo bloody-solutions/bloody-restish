@@ -1,0 +1,26 @@
+name: Check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.30
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz -o compiler.tar.gz
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  compiler.tar.gz" | sha256sum -c -
+          mkdir blood-toolchain
+          tar -xzf compiler.tar.gz -C blood-toolchain
+          echo "$RUNNER_TEMP/blood-toolchain" >> "$GITHUB_PATH"
+      - run: make check
+      - name: Check optional PKCS#11 signer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgnutls28-dev
+          make check-signer
