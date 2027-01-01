@@ -1,0 +1,90 @@
+namespace tls
+
+// Called only after the authenticated server Finished has been verified.
+pub shareable service ClientAuth {
+    fn proof(transcript: Sha2, offered: [u16]) -> Vec<u8> fails { BadSignature }
+}
+
+pub layer NoAuth: ClientAuth {
+    fn proof(_transcript: Sha2, _offered: [u16]) -> Vec<u8> fails { BadSignature } { [] }
+}
+
+priv fn client_answer(fl: Flight) -> Vec<u8> needs { ClientAuth } fails { BadSignature } {
+    if !fl.cert_request { return [] }
+    ClientAuth.proof(fl.transcript, fl.offered)?
+}
+
+priv fn client_send(mut fl: Flight, answer: [u8], mut tx: std.bytes.Bytes) {
+    fl.transcript.update(answer)
+    let at: u64 = 0
+    while at < answer.len {
+        let end = std.num.min(at + 16384, answer.len)
+        fl.write.seal(.Handshake, answer[at..end], mut tx)
+        at = end
+    }
+}
+
+pub struct Challenge {
+    pub data: Vec<u8>
+    pub scheme: SigScheme
+    priv leaf: Vec<u8>
+    priv message: Vec<u8>
+}
+
+priv fn client_scheme(leaf: Cert, offered: [u16]) -> SigScheme fails { BadSignature } {
+    if leaf.ca { fail BadSignature {} }
+    if leaf.key_usage is .Some(usage) && !usage.digital_signature { fail BadSignature {} }
+    if leaf.eku is .Some(eku) && !eku.client_auth { fail BadSignature {} }
+    for code in offered {
+        if SigScheme.from_code(code) is .Some(scheme) && scheme.takes(leaf.key) { return scheme }
+    }
+    fail BadSignature {}
+}
+
+// RFC 8446 sections 4.4.2 and 4.4.3. Fork the transcript so failed signing
+// cannot advance the live handshake.
+pub fn challenge(transcript: Sha2, offered: [u16], chain: Vec<Vec<u8>>) -> Challenge fails { BadSignature } {
+    if chain.is_empty() || chain.len() > 8 { fail BadSignature {} }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HS_CERTIFICATE)
+    let body = hs_open_len(mut out, 3)
+    out.push_byte(0)
+    let list = hs_open_len(mut out, 3)
+    for cert in chain {
+        if cert.is_empty() || out.len() + cert.len() > 1_048_576 { fail BadSignature {} }
+        let entry = hs_open_len(mut out, 3)
+        out.push_bytes(cert)
+        hs_close_len(mut out, entry, 3)
+        push_be16(mut out, 0)
+    }
+    hs_close_len(mut out, list, 3)
+    hs_close_len(mut out, body, 3)
+    let leaf = Cert.parse(chain[0]) catch { _ => fail BadSignature {} }
+    let scheme = client_scheme(leaf, offered)?
+    let h = transcript.fork()
+    defer h.wipe()
+    h.update(out.view_of())
+    let digest: [u8; 64] = [0; 64]
+    let n = h.alg().len()
+    h.finish_into(mut digest[0..n])
+    let data: [u8; 162] = [0; 162]
+    let size = certificate_verify_input_into(VerifySide.Client, digest[0..n], mut data)
+    Challenge { data: std.slice.to_vec(data[0..size]), scheme, leaf: chain[0].clone(), message: out.into_vec() }
+}
+
+// Check the proof against the configured identity before exposing it on the wire.
+pub fn Challenge.finish(ch: Challenge, signature: [u8]) -> Vec<u8> fails { BadSignature } {
+    if signature.len == 0 || signature.len > 65535 { fail BadSignature {} }
+    let cert = Cert.parse(ch.leaf) catch { _ => fail BadSignature {} }
+    verify_signature(ch.scheme.alg(), cert.key, ch.leaf, ch.data, signature)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ch.message)
+    out.push_byte(HS_CERTIFICATE_VERIFY)
+    let body = hs_open_len(mut out, 3)
+    push_be16(mut out, ch.scheme.code())
+    let sig = hs_open_len(mut out, 2)
+    out.push_bytes(signature)
+    hs_close_len(mut out, sig, 2)
+    hs_close_len(mut out, body, 3)
+    out.into_vec()
+}
