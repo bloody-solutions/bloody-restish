@@ -26,3 +26,14 @@ check-signer: signer
 csv-plugin: bloody-restish
 	mkdir -p build
 	cp bloody-restish build/restish-csv
+
+# Each package has its own build graph. Reuse the release binaries for protocol checks.
+.PHONY: ci check-bench check-plugins
+ci: check check-signer check-bench check-plugins
+
+check-bench:
+	cd bench && blood check && blood lint && blood test --engine native
+
+check-plugins: csv-plugin signer
+	./bloody-restish plugin debug ./build/restish-csv
+	./bloody-restish plugin debug ./build/restish-pkcs11
