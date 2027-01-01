@@ -1,0 +1,7 @@
+Package {
+    name: "redact"
+    version: "0.1.0"
+    toolchain: "0.0.30"
+    entry: "redact.main"
+    deps: [Dep { name: "cbor", source: .Blood }]
+}
