@@ -1,0 +1,26 @@
+namespace bloody_restish
+
+// Preserve the peer's original order, including any extra certificates it sent.
+priv fn peer_chain(peer: tls.PeerInfo) -> Vec<Vec<u8>> { peer.certificates.clone() }
+
+test "remote display keeps the supplied chain separate from the verified path" {
+    let dates = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_800_000_000_000_000_000 },
+        not_after: std.time.Timestamp { ns: 1_810_000_000_000_000_000 },
+    }
+    let ca = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Inventory CA", validity: dates, key: [2; 32], serial: [7; 16],
+    })?
+    let leaf = tls.cert_leaf_p256("inventory.test", dates, ca, [2; 32], [3; 32], [4; 16])?
+    let peer = tls.PeerInfo {
+        suite: .Aes128GcmSha256, group: .X25519, scheme: .EcdsaP256Sha256,
+        alpn: .Some("h2"), chain_len: 1, not_after: 1_810_000_000, certificates: [leaf, ca],
+    }
+    let info = cert_verified("https://inventory.test", peer, 1_800_000_000)?
+    assert info.verified && info.chain_length == 1 && info.certificates.len() == 2
+    assert info.certificates[0].names == ["DNS:inventory.test"]
+    assert info.certificates[1].subject == "CN=Inventory CA"
+    assert info.seconds_remaining == 10_000_000
+    assert cert_text(info).contains("Supplied certificates  2")
+    assert std.json.encode(info).contains("DNS:inventory.test")
+}

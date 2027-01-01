@@ -1,0 +1,27 @@
+namespace bloody_restish
+
+priv layer ClientSigning(cert: str, secret: str, signer: str, params: Vec<str>): tls.ClientAuth
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    fn proof(transcript: tls.Sha2, offered: [u16]) -> Vec<u8> fails { tls.BadSignature } {
+        if !signer.is_empty() { return token_proof(signer, params, transcript, offered)? }
+        if cert.is_empty() { return [] }
+        let bad = tls.BadSignature {}
+        let pem = std.sys.Fs.read_regular_bounded_nofollow(cert, 2_097_152) catch { _ => fail bad }
+        let chain = tls.cfg_chain_pem(pem) catch { _ => fail bad }
+        let ch = tls.challenge(transcript, offered, chain)?
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(secret, 65536) catch { _ => fail bad }
+        defer std.mem.volatile_zero(mut raw)
+        let key = tls.ServerKey.from_pem(raw) catch { _ => fail bad }
+        defer key.wipe()
+        let bytes = std.sys.Random.bytes(32) catch { _ => fail bad }
+        defer std.mem.volatile_zero(mut bytes)
+        if bytes.len() != 32 { fail bad }
+        let seed = tls.array32(bytes)
+        defer std.mem.volatile_zero(mut seed)
+        ch.finish(key.sign_scheme(ch.scheme, ch.data, seed)?)?
+    }
+}
+
+fn resolve_identity(mut opts: Options) needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !opts.tls_signer.is_empty() { opts.tls_signer = plugin_path(opts.tls_signer, "tls-signer")? }
+}

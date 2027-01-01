@@ -1,0 +1,48 @@
+namespace bloody_restish
+
+test "TLS signer init preserves values and rejects inline PINs and duplicate keys" {
+    let msg = cbor.decode(token_init(["pin_env=DEMO_PIN", "token_label=abc=def"])?)?
+    assert plugin_field(msg, "type") == "init"
+    let params = msg.get_text("params") ?? .Null
+    assert plugin_field(params, "pin_env") == "DEMO_PIN"
+    assert plugin_field(params, "token_label") == "abc=def"
+    assert (try token_init(["PIN=dummy"])).is_err()
+    assert (try token_init(["slot=0", "slot=1"])).is_err()
+    assert (try token_init(["slot"])).is_err()
+    assert (try token_init(["=value"])).is_err()
+}
+
+test "ECDSA token request hashes the challenge once without padding" {
+    let msg = cbor.decode(token_sign(.EcdsaP256Sha256, "abc")?)?
+    assert plugin_field(msg, "type") == "sign"
+    assert msg.get_text("padding").is_none()
+    assert msg.get_text("salt_length").is_none()
+    assert msg.get_text("hash") == .Some(.Unsigned { v: 5 })
+    let digest = std.enc.hex_decode_vec("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")?
+    assert msg.get_text("digest") == .Some(.Bytes { v: digest })
+}
+
+test "TLS PSS salt and digest sizes match the signature algorithm" {
+    let msg = cbor.decode(token_sign(.RsaPssRsaeSha384, "abc")?)?
+    assert plugin_field(msg, "padding") == "pss"
+    assert msg.get_text("salt_length") == .Some(.Unsigned { v: 48 })
+    assert msg.get_text("hash") == .Some(.Unsigned { v: 6 })
+    let pss = cbor.decode(token_sign(.RsaPssPssSha512, "abc")?)?
+    assert pss.get_text("salt_length") == .Some(.Unsigned { v: 64 })
+    assert pss.get_text("hash") == .Some(.Unsigned { v: 7 })
+    assert (try token_sign(.Ed25519, "abc")).is_err()
+}
+
+test "signer replies reject errors even alongside signature bytes" {
+    let e = cbor.Encoder.new()
+    e.map(2); e.text("error"); e.text("refused")
+    e.text("signature"); e.bytes([1u8, 2])
+    let denied = cbor.decode(e.finish())?
+    assert (try token_bytes(denied, "signature", 2)).is_err()
+    let ok = cbor.Encoder.new()
+    ok.map(1); ok.text("signature"); ok.bytes([1u8, 2])
+    let msg = cbor.decode(ok.finish())?
+    assert (try token_bytes(msg, "certificate", 2)).is_err()
+    assert (try token_bytes(msg, "signature", 1)).is_err()
+    assert token_bytes(msg, "signature", 2)? == [1u8, 2]
+}
